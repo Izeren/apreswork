@@ -138,10 +138,7 @@ fn list_breaks_created_at_ties_by_id_descending() {
 #[test]
 fn list_for_task_without_comments_is_empty() {
     let (store, task_id) = store_with_task();
-    assert!(store
-        .list_comments_for_task(&task_id)
-        .expect("list")
-        .is_empty());
+    assert_eq!(store.list_comments_for_task(&task_id).expect("list"), []);
 }
 
 #[test]

@@ -98,6 +98,6 @@ mod tests {
             },
         );
         let guard = state.lock_registry().expect("lock");
-        assert!(guard.profiles.is_empty());
+        assert_eq!(guard.profiles, []);
     }
 }

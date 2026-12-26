@@ -390,7 +390,7 @@ fn delete_external_events_for_calendar_noop_when_absent() {
     let remaining = store
         .get_external_events_in_range(window_start(), window_end())
         .expect("get");
-    assert!(remaining.is_empty());
+    assert_eq!(remaining, []);
 }
 
 #[test]

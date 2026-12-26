@@ -35,7 +35,7 @@ fn create_and_get_template_roundtrip() {
     assert_eq!(loaded.start_date, template.start_date);
     assert_eq!(loaded.created_at, template.created_at);
     assert_eq!(loaded.updated_at, template.updated_at);
-    assert!(loaded.labels.is_empty());
+    assert_eq!(loaded.labels, [] as [String; 0]);
 }
 
 #[test]
@@ -181,7 +181,7 @@ fn cadence_from_db_error_cases(ctype: &str, cdata: &str) {
 fn create_template_with_no_labels() {
     let store = SqliteStore::new_in_memory();
     let template = make_test_template(&store);
-    assert!(template.labels.is_empty());
+    assert_eq!(template.labels, [] as [String; 0]);
 
     store.create_template(&template).expect("create_template");
     let loaded = store
@@ -189,14 +189,14 @@ fn create_template_with_no_labels() {
         .expect("get_template")
         .expect("template should exist");
 
-    assert!(loaded.labels.is_empty());
+    assert_eq!(loaded.labels, [] as [String; 0]);
 }
 
 #[test]
 fn list_templates_empty() {
     let store = SqliteStore::new_in_memory();
     let all = store.list_templates().expect("list_templates");
-    assert!(all.is_empty());
+    assert_eq!(all, []);
 }
 
 #[test]

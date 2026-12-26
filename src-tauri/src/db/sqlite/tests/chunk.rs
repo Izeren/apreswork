@@ -280,7 +280,7 @@ fn get_agenda_in_range_no_labels_returns_empty_vec() {
 
     let items = agenda_for_fixture_day(&store);
     assert_eq!(items.len(), 1);
-    assert!(items[0].task_labels.is_empty());
+    assert_eq!(items[0].task_labels, [] as [String; 0]);
 }
 
 #[test]

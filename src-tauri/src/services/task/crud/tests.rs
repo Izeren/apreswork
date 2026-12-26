@@ -58,7 +58,7 @@ fn create_task_happy_path() {
     assert_eq!(task.status, TaskStatus::Pending);
     assert_eq!(task.min_chunk_minutes, 30);
     assert!(!task.no_split);
-    assert!(task.labels.is_empty());
+    assert_eq!(task.labels, [] as [String; 0]);
     assert!(task.recurring_template_id.is_none());
     assert!(task.deadline.is_some());
 

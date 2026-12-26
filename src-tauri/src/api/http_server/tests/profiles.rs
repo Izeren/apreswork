@@ -43,7 +43,10 @@ async fn list_profiles_json(
 
 #[tokio::test]
 async fn list_profiles_empty_registry_returns_empty_array() {
-    assert!(list_profiles_json(memory_profiles_state()).await.is_empty());
+    assert_eq!(
+        list_profiles_json(memory_profiles_state()).await,
+        [] as [serde_json::Value; 0]
+    );
 }
 
 #[tokio::test]

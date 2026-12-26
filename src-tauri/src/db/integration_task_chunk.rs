@@ -339,7 +339,7 @@ fn filter_no_match_returns_empty() {
         ..TaskFilter::default()
     };
     let found = store.list_tasks(&filter).expect("list_tasks");
-    assert!(found.is_empty());
+    assert_eq!(found, []);
 }
 
 #[test]

@@ -92,7 +92,7 @@ fn create_schedule_happy_path() {
     assert_eq!(schedule.updated_at, test_now());
 
     for window in &schedule.windows {
-        assert!(!window.id.is_empty());
+        assert_ne!(window.id, "");
         assert_eq!(window.schedule_id, schedule.id);
     }
 

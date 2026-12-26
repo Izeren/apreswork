@@ -77,6 +77,39 @@ fn verify_rejects_malformed_archives(entries: &[(&str, &[u8])], expected: &str) 
     assert!(err.to_string().contains(expected), "got: {err}");
 }
 
+/// A one-entry archive whose entry claims to be encrypted.
+fn encrypted_entry_zip() -> Vec<u8> {
+    let mut zip = zip_with_entries(&[(DB_ENTRY_NAME, b"x")]);
+    let central = zip
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .expect("central directory header");
+    // Bit 0 of the general purpose flags, in the local and central headers.
+    zip[6] |= 1;
+    zip[central + 8] |= 1;
+    zip
+}
+
+/// A one-entry archive whose name is flagged as UTF-8 but is not valid UTF-8.
+fn undecodable_name_zip() -> Vec<u8> {
+    let mut zip = zip_with_entries(&[("\u{e9}.db", b"x")]);
+    let marker = "\u{e9}".as_bytes();
+    for start in 0..zip.len() - marker.len() {
+        if &zip[start..start + marker.len()] == marker {
+            zip[start..start + marker.len()].fill(0xFF);
+        }
+    }
+    zip
+}
+
+#[test_case(&encrypted_entry_zip(), "could not read backup archive entry: " ; "encrypted_entry")]
+#[test_case(&undecodable_name_zip(), "unexpected backup archive entry" ; "undecodable_name")]
+fn verify_rejects_damaged_entries(zip_bytes: &[u8], expected: &str) {
+    let work = tempdir().expect("workdir");
+    let err = archive::extract_and_verify(zip_bytes, work.path(), 99).expect_err("must reject");
+    assert!(err.to_string().contains(expected), "got: {err}");
+}
+
 #[test]
 fn verify_rejects_a_non_database_entry_and_cleans_up() {
     let work = tempdir().expect("workdir");
