@@ -250,7 +250,7 @@ fn create_user_event_rejects_invalid_input(bad: BadInput) {
         "expected Validation, got: {err:?}"
     );
     // Validation fails before any provider write or mirror mutation.
-    assert!(sync.get_recorded_user_event_ops().is_empty());
+    assert_eq!(sync.get_recorded_user_event_ops(), []);
     assert_eq!(count_rows(&store, "external_events"), 0);
 }
 
@@ -415,7 +415,7 @@ fn delete_user_event_unmirrored_is_not_found_and_skips_provider() {
     )
     .unwrap_err();
     assert!(matches!(err, AppError::NotFound { .. }), "got: {err:?}");
-    assert!(sync.get_recorded_user_event_ops().is_empty());
+    assert_eq!(sync.get_recorded_user_event_ops(), []);
 }
 
 #[test]
@@ -484,5 +484,5 @@ fn update_and_delete_reject_blank_event_id() {
         "got: {delete_err:?}"
     );
 
-    assert!(sync.get_recorded_user_event_ops().is_empty());
+    assert_eq!(sync.get_recorded_user_event_ops(), []);
 }

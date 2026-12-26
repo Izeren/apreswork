@@ -80,7 +80,7 @@ mod tests {
     fn test_store_has_seeded_default_schedule() {
         let store = test_store();
         let id = default_schedule_id(&store);
-        assert!(!id.is_empty());
+        assert_ne!(id, "");
         assert!(store.get_schedule(&id).expect("get").unwrap().is_default);
     }
 

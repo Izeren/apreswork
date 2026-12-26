@@ -59,7 +59,7 @@ fn create_persists_comment_with_now_timestamps() {
     assert_eq!(comment.content, "First!");
     assert_eq!(comment.created_at, now);
     assert_eq!(comment.updated_at, now);
-    assert!(!comment.id.is_empty());
+    assert_ne!(comment.id, "");
     let fetched = store.get_comment(&comment.id).expect("get").expect("row");
     assert_eq!(fetched, comment);
 }
@@ -344,7 +344,7 @@ fn system_comment_uses_reserved_author_and_now() {
     assert_eq!(comment.content, "Chunk completed");
     assert_eq!(comment.created_at, now);
     assert_eq!(comment.updated_at, now);
-    assert!(!comment.id.is_empty());
+    assert_ne!(comment.id, "");
 }
 
 #[test_case(0, "0m" ; "zero")]

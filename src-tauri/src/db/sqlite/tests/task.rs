@@ -41,7 +41,7 @@ fn create_and_get_task_roundtrip() {
     assert_eq!(loaded.no_split, task.no_split);
     assert_eq!(loaded.recurring_template_id, task.recurring_template_id);
     assert_eq!(loaded.expire_at, task.expire_at);
-    assert!(loaded.labels.is_empty());
+    assert_eq!(loaded.labels, [] as [String; 0]);
 }
 
 #[test]
@@ -327,7 +327,7 @@ fn list_tasks_unlabeled_true_with_label_include_matches_nothing() {
         ..TaskFilter::default()
     };
     let found = store.list_tasks(&filter).expect("list_tasks");
-    assert!(found.is_empty());
+    assert_eq!(found, []);
 }
 
 #[test]
@@ -607,7 +607,7 @@ fn list_tasks_filter_by_schedule_id() {
         ..TaskFilter::default()
     };
     let found = store.list_tasks(&filter).expect("list_tasks");
-    assert!(found.is_empty());
+    assert_eq!(found, []);
 }
 
 #[test]
@@ -685,7 +685,7 @@ fn label_pairs(store: &SqliteStore) -> Vec<(String, i64)> {
 #[test]
 fn list_labels_empty_store_returns_empty() {
     let store = SqliteStore::new_in_memory();
-    assert!(label_pairs(&store).is_empty());
+    assert_eq!(label_pairs(&store), []);
 }
 
 #[test]

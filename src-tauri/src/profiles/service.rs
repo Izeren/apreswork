@@ -276,7 +276,7 @@ mod tests {
 
         delete_profile(&mut registry, dir.path(), &created.id).expect("delete");
 
-        assert!(registry.profiles.is_empty());
+        assert_eq!(registry.profiles, []);
         assert_eq!(registry.last_used, None, "stale pointer cleared");
         assert!(!registry::profile_dir(dir.path(), &created.id).exists());
         let persisted = registry::load(dir.path()).expect("load").expect("present");
@@ -309,7 +309,7 @@ mod tests {
         std::fs::remove_dir_all(registry::profile_dir(dir.path(), &created.id))
             .expect("pre-remove");
         delete_profile(&mut registry, dir.path(), &created.id).expect("delete");
-        assert!(registry.profiles.is_empty());
+        assert_eq!(registry.profiles, []);
     }
 
     #[test]

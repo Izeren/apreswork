@@ -374,7 +374,7 @@ fn pull_noop_when_no_calendars_selected() {
 
     pull_external_events(&store, &sync, now).expect("pull ok");
 
-    assert!(sync.recorded_calls().is_empty());
+    assert_eq!(sync.recorded_calls(), []);
 }
 
 #[test]

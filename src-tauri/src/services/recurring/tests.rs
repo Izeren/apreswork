@@ -578,9 +578,10 @@ fn orphaned_template_with_no_instances_returns_virtual_task() {
 #[test]
 fn orphaned_no_templates_returns_empty() {
     let store = test_store_with_config(default_config());
-    assert!(get_orphaned_template_instances(&store, test_now())
-        .expect("should succeed")
-        .is_empty());
+    assert_eq!(
+        get_orphaned_template_instances(&store, test_now()).expect("should succeed"),
+        []
+    );
 }
 
 // For each row: (update input, seeded status, is_pinned, expected_survives).

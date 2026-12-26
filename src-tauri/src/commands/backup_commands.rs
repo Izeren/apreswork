@@ -222,7 +222,7 @@ mod tests {
             .await
             .expect("export");
         let bytes = std::fs::read(&dest).expect("read export");
-        assert!(!bytes.is_empty());
+        assert_ne!(bytes, [] as [u8; 0]);
         assert_eq!(&bytes[0..2], b"PK", "must be a zip archive");
     }
 

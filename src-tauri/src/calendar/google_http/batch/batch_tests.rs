@@ -578,7 +578,7 @@ fn batch_sync_ops_empty_ops_makes_no_request() {
         &[],
     )
     .expect("empty");
-    assert!(results.is_empty());
+    assert_eq!(results, []);
 }
 
 #[test]
