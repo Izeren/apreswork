@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { invoke } from '@tauri-apps/api/core';
-import { openUrl } from '@tauri-apps/plugin-opener';
 import type {
   ActiveProfile,
   AgendaItem,
@@ -203,7 +202,7 @@ export function triggerRescheduleIncremental(taskIds: string[]): Promise<Schedul
 
 /** Open a URL in the system browser (never navigates the webview). */
 export function openExternalUrl(url: string): Promise<void> {
-  return openUrl(url);
+  return invoke('open_external_url', { url });
 }
 
 /** Returns the consent URL; the loopback exchange completes in the background. */

@@ -103,10 +103,12 @@ pub fn extract_and_verify(
     let mut entry = archive
         .by_index(0)
         .map_err(|e| AppError::Backup(format!("could not read backup archive entry: {e}")))?;
-    if entry.name() != DB_ENTRY_NAME {
+    let name = entry
+        .name()
+        .map_err(|e| AppError::Backup(format!("could not read backup archive entry name: {e}")))?;
+    if name != DB_ENTRY_NAME {
         return Err(AppError::Backup(format!(
-            "unexpected backup archive entry '{}' (expected '{DB_ENTRY_NAME}')",
-            entry.name()
+            "unexpected backup archive entry '{name}' (expected '{DB_ENTRY_NAME}')"
         )));
     }
 

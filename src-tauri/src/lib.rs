@@ -38,7 +38,6 @@ const GRACEFUL_EXIT_BACKUP_TIMEOUT_SECS: u64 = 5;
 #[allow(clippy::too_many_lines)] // length is the declarative command registration list, not logic
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             commands::task_commands::create_task,
@@ -106,6 +105,7 @@ pub fn run() {
             commands::backup_commands::import_backup_from_file,
             commands::credentials_commands::google_client_credentials_saved,
             commands::credentials_commands::save_google_client_credentials,
+            commands::opener_commands::open_external_url,
         ])
         .setup(|app| {
             if cfg!(debug_assertions) {

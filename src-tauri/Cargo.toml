@@ -26,8 +26,7 @@ serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
 tauri = { version = "2.11", features = [] }
 tauri-plugin-log = "2"
-tauri-plugin-opener = "2"
-rusqlite = { version = "0.34", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 thiserror = "2"
@@ -41,9 +40,12 @@ tokio = { version = "1", features = ["net", "macros"] }
 oauth2 = { version = "5", default-features = false, features = ["reqwest-blocking"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 url = "2"
+# Opens validated links with the OS default handler (open_external_url). Replaces
+# tauri-plugin-opener, which pulled zbus 5 (unmaintained crates) on Linux.
+open = "5"
 # Backup archives (M11): single-entry zip around a VACUUM INTO snapshot.
 # Default features trimmed — deflate only (no crypto/lzma/zstd surface).
-zip = { version = "7.2.0", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # Native save/open dialogs for manual backup export/import (M11.3).
 tauri-plugin-dialog = "2.7.1"
 
@@ -64,6 +66,10 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+
+# apple-native: macOS Keychain through Security.framework (system library, no extra dependency).
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
 
 [dev-dependencies]
 test-case = "3"
