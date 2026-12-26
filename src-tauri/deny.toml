@@ -6,29 +6,11 @@ no-default-features = false
 [advisories]
 unmaintained = "all"
 ignore = [
-  # GTK3 bindings — unmaintained upstream, pulled in by Tauri on Linux.
-  # Tauri 2.x depends on gtk3-rs; migration to gtk4-rs is a Tauri upstream task.
-  "RUSTSEC-2024-0370",  # gtk3-macros
-  "RUSTSEC-2024-0411",  # gdk
-  "RUSTSEC-2024-0412",  # gdk-sys
-  "RUSTSEC-2024-0413",  # atk
-  "RUSTSEC-2024-0414",  # gdk-pixbuf
-  "RUSTSEC-2024-0415",  # gdk-pixbuf-sys
-  "RUSTSEC-2024-0416",  # atk-sys
-  "RUSTSEC-2024-0417",  # gdkx11
-  "RUSTSEC-2024-0418",  # gdkx11-sys
-  "RUSTSEC-2024-0419",  # gtk
-  "RUSTSEC-2024-0420",  # gtk-sys
-  # Transitive deps of Tauri — no direct fix available
-  "RUSTSEC-2025-0057",  # fxhash (via selectors → kuchikiki → tauri-utils)
-  "RUSTSEC-2025-0075",  # unic-char-range (via urlpattern → tauri-utils)
-  "RUSTSEC-2025-0080",  # unic-common (via urlpattern → tauri-utils)
-  "RUSTSEC-2025-0081",  # unic-char-property (via urlpattern → tauri-utils)
-  "RUSTSEC-2025-0098",  # glib (via gtk → tauri)
-  "RUSTSEC-2025-0100",  # gobject-sys (via glib → gtk → tauri)
-  # quick-xml (via plist → tauri) — macOS-only dep; no fix available yet
-  "RUSTSEC-2026-0194",  # quadratic attribute-duplicate-check in BytesStart
-  "RUSTSEC-2026-0195",  # unbounded namespace allocation in NsReader
+  # chrono / chrono-tz (direct deps) — flagged unmaintained, no patched release
+  # and no vulnerability. Revisit when a maintained fork or successor appears;
+  # migrating date/time handling (e.g. to jiff) is a project-wide change.
+  "RUSTSEC-2026-0543",  # chrono
+  "RUSTSEC-2026-0555",  # chrono-tz
 ]
 
 [licenses]
@@ -59,6 +41,9 @@ skip-tree = [
   { name = "tauri", version = ">=2" },
   { name = "tauri-build", version = ">=2" },
   { name = "tauri-plugin-log", version = ">=2" },
+  # Windows-only: ring (via rustls → reqwest/oauth2) pins windows-sys 0.52 while
+  # keyring/rfd use 0.60. Never built on Linux/macOS; drop when ring moves on.
+  { name = "windows-sys", version = "=0.52.0" },
 ]
 
 [sources]

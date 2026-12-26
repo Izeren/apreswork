@@ -54,7 +54,8 @@ fn backup_zip_contains_only_the_database_never_the_token_file() {
     let reader = std::io::Cursor::new(zip_bytes);
     let zip = zip::ZipArchive::new(reader).expect("open zip");
     assert_eq!(zip.len(), 1, "exactly one entry");
-    assert_eq!(zip.file_names().next(), Some(DB_ENTRY_NAME));
+    let first = zip.file_names().next().map(|n| n.expect("entry name"));
+    assert_eq!(first.as_deref(), Some(DB_ENTRY_NAME));
 }
 
 #[test]

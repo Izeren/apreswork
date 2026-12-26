@@ -4,6 +4,7 @@
 pub mod cadence;
 pub mod date_utils;
 pub mod enums;
+pub mod external_url;
 pub mod inputs;
 pub mod models;
 pub mod validation;
