@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
 
+# Versions are fixed. Raise one only to a release that is at least 14 days old.
 permissions:
   contents: read
 
@@ -15,41 +16,31 @@ concurrency:
 jobs:
   rust:
     name: Rust
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 1
 
       - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libxdo-dev \
-            libdbus-1-dev \
-            build-essential \
-            curl \
-            wget \
-            file
+        run: bash scripts/ci-linux-deps.sh
 
       - name: Set up Rust (stable)
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
-          components: llvm-tools-preview
+          toolchain: "1.100.1"
+          components: rustfmt, clippy, llvm-tools-preview
           cache: false
           rustflags: ""
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
-          tool: cargo-deny
+          tool: cargo-deny@0.22.3
+          fallback: none
 
       - name: Cargo cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
           shared-key: rust-stable
@@ -58,12 +49,12 @@ jobs:
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 
       - name: cargo clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
 
       - name: cargo test
         env:
           TZ: UTC
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
       - name: cargo deny
         working-directory: src-tauri
@@ -77,16 +68,16 @@ jobs:
 
   frontend:
     name: Frontend
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 1
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: "22"
+          node-version: "22.24.0"
           cache: "npm"
 
       - name: Install dependencies
@@ -118,50 +109,40 @@ jobs:
 
   coverage:
     name: Coverage
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: rust
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
       - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libxdo-dev \
-            libdbus-1-dev \
-            build-essential \
-            curl \
-            wget \
-            file
+        run: bash scripts/ci-linux-deps.sh
 
       - name: Set up Rust (stable)
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
+          toolchain: "1.100.1"
           components: llvm-tools-preview
           cache: false
           rustflags: ""
 
       - name: Set up Rust (nightly)
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-12-15
           components: llvm-tools-preview
           cache: false
           rustflags: ""
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov@0.9.4
+          fallback: none
 
       - name: Cargo cache (nightly)
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
           shared-key: rust-nightly
@@ -169,13 +150,62 @@ jobs:
       - name: Run coverage
         env:
           TZ: UTC
+          COVERAGE_NIGHTLY: nightly-2026-12-15
         # base.sha is empty on push; the script then defaults to HEAD (harmless empty diff)
         run: bash scripts/coverage.sh -b "${{ github.event.pull_request.base.sha }}"
 
       - name: Upload to Codecov
         if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
         with:
           files: coverage/branch.lcov
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: true
+          version: v11.3.2
+
+  build:
+    name: Build (${{ matrix.system }})
+    strategy:
+      # Each system must report its own result.
+      fail-fast: false
+      matrix:
+        include:
+          - { system: Linux, os: ubuntu-24.04 }
+          - { system: macOS, os: macos-15 }
+          - { system: Windows, os: windows-2025 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 1
+
+      - name: Install Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-linux-deps.sh
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.24.0"
+          cache: "npm"
+
+      - name: Set up Rust (stable)
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          toolchain: "1.100.1"
+          cache: false
+          rustflags: ""
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          shared-key: rust-release
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Compiles the release app and checks that the npm packages match the crates.
+      # Installers are not built.
+      - name: tauri build
+        run: npx --no-install tauri build --no-bundle -- --locked

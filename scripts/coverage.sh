@@ -4,6 +4,7 @@
 
 # Run code coverage checks with threshold enforcement.
 # Requires: cargo-llvm-cov, nightly toolchain with llvm-tools-preview
+# COVERAGE_NIGHTLY selects a dated nightly (CI sets it).
 #
 # Usage:
 #   bash scripts/coverage.sh              # print summary to stdout
@@ -357,15 +358,15 @@ branch_gap_report_path="$REPO_ROOT/coverage/branch-gaps.txt"
 branch_summary_path="$REPO_ROOT/coverage/branch-summary.txt"
 changed_code_report_path="$REPO_ROOT/coverage/changed-code-coverage.txt"
 branch_gate_failed=0
-if ! cargo +nightly llvm-cov --ignore-filename-regex "$COVERAGE_IGNORE_REGEX" --branch --fail-under-lines 90 --fail-under-regions 90 --lcov --output-path "$branch_lcov_path" 2>&1; then
+if ! cargo "+${COVERAGE_NIGHTLY:-nightly}" llvm-cov --ignore-filename-regex "$COVERAGE_IGNORE_REGEX" --branch --fail-under-lines 90 --fail-under-regions 90 --lcov --output-path "$branch_lcov_path" 2>&1; then
   branch_gate_failed=1
 fi
 
 if [[ -f "$branch_lcov_path" ]]; then
-  cargo +nightly llvm-cov report --ignore-filename-regex "$COVERAGE_IGNORE_REGEX" --branch --summary-only > "$branch_summary_path"
+  cargo "+${COVERAGE_NIGHTLY:-nightly}" llvm-cov report --ignore-filename-regex "$COVERAGE_IGNORE_REGEX" --branch --summary-only > "$branch_summary_path"
   # Same nightly profdata re-rendered as a browsable report: per-file drill-down
   # with Line/Region/Branch columns (the stable HTML above lacks branch data).
-  cargo +nightly llvm-cov report --ignore-filename-regex "$COVERAGE_IGNORE_REGEX" --branch --html --output-dir "$REPO_ROOT/coverage/html-branch"
+  cargo "+${COVERAGE_NIGHTLY:-nightly}" llvm-cov report --ignore-filename-regex "$COVERAGE_IGNORE_REGEX" --branch --html --output-dir "$REPO_ROOT/coverage/html-branch"
   report "Branch HTML report: $REPO_ROOT/coverage/html-branch/html/index.html"
   generate_branch_gap_report "$branch_lcov_path" "$branch_gap_report_path"
   report "Branch gap report: $branch_gap_report_path"
