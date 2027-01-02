@@ -8,21 +8,33 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Local, NaiveDate, Utc};
+use reqwest::StatusCode;
 
 use super::google::GoogleCalendarSync;
 use crate::error::AppError;
 use crate::traits::calendar_sync::{
-    ExternalCalendar, ExternalEvent, RemoteChunkEvent, UserEventPayload,
+    ExternalCalendar, ExternalEvent, RemoteChunkEvent, UserEventPayload, CHUNK_MARKER_KEY,
 };
 
 /// Wraps an error message as `AppError::CalendarSync`, with the prefix
 /// `PARSE_ERR_PREFIX`. The message can be a JSON error or a body read error.
 fn parse_err(e: impl std::fmt::Display) -> AppError {
-    AppError::CalendarSync(format!("Google API response parse error: {e}"))
+    AppError::CalendarSync(format!("{PARSE_ERR_PREFIX}: {e}"))
 }
 
-fn http_status_err(status_u16: u16) -> AppError {
-    AppError::CalendarSync(format!("Google API request failed with HTTP {status_u16}"))
+/// Deserializes `json` into `T`. Gives `AppError::CalendarSync` when the shape does not match
+/// `T`.
+fn parse_json<T: serde::de::DeserializeOwned>(json: serde_json::Value) -> Result<T, AppError> {
+    serde_json::from_value(json).map_err(parse_err)
+}
+
+/// Builds the `AppError::CalendarSync` for a non-success status, with the status code in the
+/// message. `attempts` adds the attempt count of an exhausted retry.
+fn http_status_err(status_u16: u16, attempts: Option<u32>) -> AppError {
+    let suffix = attempts.map_or_else(String::new, |n| format!(" after {n} attempts"));
+    AppError::CalendarSync(format!(
+        "Google API request failed with HTTP {status_u16}{suffix}"
+    ))
 }
 
 /// Retry policy for Google API calls (403 / 429 rate-limit responses).
@@ -34,11 +46,22 @@ pub(crate) struct BackoffPolicy {
     pub max_attempts: u32,
 }
 
+const DEFAULT_BACKOFF_BASE_DELAY_MS: u64 = 500;
+const DEFAULT_BACKOFF_MAX_ATTEMPTS: u32 = 3;
+const CALENDAR_LIST_MAX_RESULTS: &str = "250";
+const EVENTS_LIST_MAX_RESULTS: &str = "2500";
+/// The format of the `date` field of an all-day event.
+const DATE_FORMAT: &str = "%Y-%m-%d";
+const CALENDAR_TITLE: &str = "Après Work";
+const PARSE_ERR_PREFIX: &str = "Google API response parse error";
+/// The `timeZone` sent with timed event bounds.
+const TIME_ZONE_UTC: &str = "UTC";
+
 impl Default for BackoffPolicy {
     fn default() -> Self {
         Self {
-            base_delay: Duration::from_millis(500),
-            max_attempts: 3,
+            base_delay: Duration::from_millis(DEFAULT_BACKOFF_BASE_DELAY_MS),
+            max_attempts: DEFAULT_BACKOFF_MAX_ATTEMPTS,
         }
     }
 }
@@ -46,9 +69,10 @@ impl Default for BackoffPolicy {
 /// One page of a list endpoint.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CalendarListResponse {
-    #[serde(default)]
-    items: Vec<CalendarListItem>,
+struct Page<T> {
+    // A plain `default` makes the derive require `T: Default`.
+    #[serde(default = "Vec::new")]
+    items: Vec<T>,
     next_page_token: Option<String>,
 }
 
@@ -57,14 +81,6 @@ struct CalendarListItem {
     id: Option<String>,
     summary: Option<String>,
     primary: Option<bool>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct EventsListResponse {
-    #[serde(default)]
-    items: Vec<EventItem>,
-    next_page_token: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -108,31 +124,16 @@ struct CreateCalendarResponse {
 struct AppEventItem {
     id: Option<String>,
     etag: Option<String>,
-    start: Option<EventTime>,
-    end: Option<EventTime>,
+    start: Option<EventDateTime>,
+    end: Option<EventDateTime>,
     summary: Option<String>,
     description: Option<String>,
-    #[serde(rename = "extendedProperties")]
     extended_properties: Option<AppExtendedProperties>,
 }
 
 #[derive(serde::Deserialize)]
 struct AppExtendedProperties {
     private: Option<std::collections::HashMap<String, String>>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct EventTime {
-    date_time: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AppEventsListResponse {
-    #[serde(default)]
-    items: Vec<AppEventItem>,
-    next_page_token: Option<String>,
 }
 
 /// Execute an authorized request with 401-refresh-once and 403/429 backoff.
@@ -160,27 +161,25 @@ pub(crate) fn execute_authorized_raw(
 
     // Terminates: see the status rules in the doc comment above.
     loop {
-        let started = std::time::Instant::now();
-        let response = build(&token).send().map_err(|e| {
-            AppError::CalendarSync(format!(
-                "Google API request failed: {}",
-                e.status()
-                    .map_or_else(|| "network error".to_owned(), |s| s.to_string())
-            ))
+        let started = provider.clock().instant();
+        // The error is dropped: its text holds the request URL.
+        let response = build(&token).send().map_err(|_| {
+            AppError::CalendarSync("Google API request failed: network error".into())
         })?;
 
         let status_u16 = response.status().as_u16();
         log::info!(
             "google_http: {} -> {status_u16} in {}ms",
             response.url().path(),
-            started.elapsed().as_millis()
+            provider.clock().elapsed_since(started).as_millis()
         );
 
-        if status_u16 == 401 {
+        if response.status() == StatusCode::UNAUTHORIZED {
             if refreshed_once {
-                return Err(AppError::CalendarSync(
-                    "reconnect required: Google rejected the credentials (HTTP 401)".into(),
-                ));
+                return Err(AppError::CalendarSync(format!(
+                    "reconnect required: Google rejected the credentials (HTTP {})",
+                    StatusCode::UNAUTHORIZED.as_u16()
+                )));
             }
             log::info!("google_http: 401 — refreshing token");
             token = provider.access_token(now, true)?;
@@ -188,21 +187,18 @@ pub(crate) fn execute_authorized_raw(
             continue;
         }
 
-        if status_u16 == 403 || status_u16 == 429 {
+        if matches!(
+            response.status(),
+            StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+        ) {
             backoff_attempt += 1;
             if backoff_attempt >= backoff.max_attempts {
-                return Err(AppError::CalendarSync(format!(
-                    "Google API request failed with HTTP {status_u16} after {} attempts",
-                    backoff.max_attempts
-                )));
+                return Err(http_status_err(status_u16, Some(backoff.max_attempts)));
             }
-            // Exponential backoff: base_delay * 2^(attempt-1).
-            // backoff_attempt is always >= 1 here.
-            #[allow(clippy::arithmetic_side_effects)]
-            // attempt >= 1, max is max_attempts-1; no overflow for realistic values
-            let delay = backoff
-                .base_delay
-                .saturating_mul(1u32 << (backoff_attempt - 1));
+            let factor = 1u32
+                .checked_shl(backoff_attempt.saturating_sub(1))
+                .unwrap_or(u32::MAX);
+            let delay = backoff.base_delay.saturating_mul(factor);
             log::info!(
                 "google_http: backoff {}ms after HTTP {status_u16}",
                 delay.as_millis()
@@ -236,60 +232,28 @@ fn send_authorized(
     let status_u16 = status.as_u16();
 
     if !status.is_success() {
-        return Err(http_status_err(status_u16));
+        return Err(http_status_err(status_u16, None));
     }
 
-    let text = response.text().map_err(|_| {
-        AppError::CalendarSync("Google API response parse error: failed to read body".into())
-    })?;
+    let text = response
+        .text()
+        .map_err(|_| parse_err("failed to read body"))?;
     let json: serde_json::Value = serde_json::from_str(&text).map_err(parse_err)?;
     Ok(json)
 }
 
-/// Implemented by every `*ListResponse` DTO so [`fetch_all_pages`] can drive
-/// `nextPageToken` pagination generically.
-trait PagedResponse: serde::de::DeserializeOwned {
-    type Item;
-
-    /// Split the page into its items and the `nextPageToken` (if any).
-    fn into_parts(self) -> (Vec<Self::Item>, Option<String>);
-}
-
-impl PagedResponse for CalendarListResponse {
-    type Item = CalendarListItem;
-    fn into_parts(self) -> (Vec<Self::Item>, Option<String>) {
-        (self.items, self.next_page_token)
-    }
-}
-
-impl PagedResponse for EventsListResponse {
-    type Item = EventItem;
-    fn into_parts(self) -> (Vec<Self::Item>, Option<String>) {
-        (self.items, self.next_page_token)
-    }
-}
-
-impl PagedResponse for AppEventsListResponse {
-    type Item = AppEventItem;
-    fn into_parts(self) -> (Vec<Self::Item>, Option<String>) {
-        (self.items, self.next_page_token)
-    }
-}
-
-/// Follow `nextPageToken` pagination for a Google list endpoint, collecting
-/// every item across all pages.
+/// Collects the items of all pages, following `next_page_token` until it is absent. The first
+/// request or parse error is returned as `Err`.
 ///
-/// `base_query` is sent with every request; `pageToken` is appended
-/// automatically for pages after the first. A deserialization failure surfaces
-/// as [`AppError::CalendarSync`] with the shared parse-error message.
-fn fetch_all_pages<R: PagedResponse>(
+/// Blocks the thread with `std::thread::sleep` while `execute_authorized_raw` retries a response.
+fn fetch_all_pages<T: serde::de::DeserializeOwned>(
     provider: &GoogleCalendarSync,
     backoff: &BackoffPolicy,
     now: DateTime<Utc>,
     url: &str,
     base_query: &[(&str, &str)],
-) -> Result<Vec<R::Item>, AppError> {
-    let mut results: Vec<R::Item> = Vec::new();
+) -> Result<Vec<T>, AppError> {
+    let mut results: Vec<T> = Vec::new();
     let mut page_token: Option<String> = None;
 
     loop {
@@ -306,11 +270,10 @@ fn fetch_all_pages<R: PagedResponse>(
             req
         })?;
 
-        let resp: R = serde_json::from_value(json).map_err(parse_err)?;
-        let (items, next) = resp.into_parts();
-        results.extend(items);
+        let page: Page<T> = parse_json(json)?;
+        results.extend(page.items);
 
-        page_token = next;
+        page_token = page.next_page_token;
         if page_token.is_none() {
             break;
         }
@@ -333,12 +296,12 @@ pub(crate) fn list_calendars(
     let api_base = api_base_of(provider);
     let cal_list_url = format!("{api_base}/users/me/calendarList");
 
-    let items = fetch_all_pages::<CalendarListResponse>(
+    let items = fetch_all_pages::<CalendarListItem>(
         provider,
         backoff,
         now,
         &cal_list_url,
-        &[("maxResults", "250")],
+        &[("maxResults", CALENDAR_LIST_MAX_RESULTS)],
     )?;
 
     Ok(items
@@ -367,21 +330,8 @@ pub(crate) fn list_events(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> Result<Vec<ExternalEvent>, AppError> {
-    let (events_url_str, start_str, end_str) =
-        events_url_and_range(provider, calendar_id, start, end)?;
-
-    let items = fetch_all_pages::<EventsListResponse>(
-        provider,
-        backoff,
-        now,
-        &events_url_str,
-        &[
-            ("singleEvents", "true"),
-            ("timeMin", start_str.as_str()),
-            ("timeMax", end_str.as_str()),
-            ("maxResults", "2500"),
-        ],
-    )?;
+    let items =
+        fetch_events_in_range::<EventItem>(provider, backoff, now, calendar_id, start, end, &[])?;
 
     Ok(items
         .iter()
@@ -467,7 +417,7 @@ fn parse_event_datetime(dt: &EventDateTime) -> Option<DateTime<Utc>> {
     }
 
     if let Some(date_str) = &dt.date {
-        let naive = NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok()?;
+        let naive = NaiveDate::parse_from_str(date_str, DATE_FORMAT).ok()?;
         let naive_midnight = naive.and_hms_opt(0, 0, 0)?;
         return naive_midnight
             .and_local_timezone(Local)
@@ -489,14 +439,14 @@ pub(crate) fn create_calendar(
     now: DateTime<Utc>,
 ) -> Result<String, AppError> {
     let api_base = api_base_of(provider);
-    let url = format!("{api_base}/calendars");
-    let body = serde_json::json!({"summary": "Après Work"});
+    let url = calendars_url(api_base);
+    let body = serde_json::json!({"summary": CALENDAR_TITLE});
 
     let json = send_authorized(provider, backoff, now, &|token| {
         provider.http().post(&url).bearer_auth(token).json(&body)
     })?;
 
-    let resp: CreateCalendarResponse = serde_json::from_value(json).map_err(parse_err)?;
+    let resp: CreateCalendarResponse = parse_json(json)?;
     Ok(resp.id)
 }
 
@@ -517,21 +467,14 @@ pub(crate) fn list_app_calendar_events(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> Result<Vec<RemoteChunkEvent>, AppError> {
-    let (events_url_str, start_str, end_str) =
-        events_url_and_range(provider, calendar_id, start, end)?;
-
-    let items = fetch_all_pages::<AppEventsListResponse>(
+    let items = fetch_events_in_range::<AppEventItem>(
         provider,
         backoff,
         now,
-        &events_url_str,
-        &[
-            ("singleEvents", "true"),
-            ("showDeleted", "false"),
-            ("timeMin", start_str.as_str()),
-            ("timeMax", end_str.as_str()),
-            ("maxResults", "2500"),
-        ],
+        calendar_id,
+        start,
+        end,
+        &[("showDeleted", "false")],
     )?;
 
     let mut results: Vec<RemoteChunkEvent> = Vec::new();
@@ -540,7 +483,7 @@ pub(crate) fn list_app_calendar_events(
             .extended_properties
             .as_ref()
             .and_then(|ep| ep.private.as_ref())
-            .and_then(|p| p.get("apreswork_chunk_id"))
+            .and_then(|p| p.get(CHUNK_MARKER_KEY))
             .is_some();
         if !has_marker {
             continue;
@@ -576,7 +519,7 @@ pub(crate) fn list_app_calendar_events(
 ///
 /// Gives `None` when `dateTime` is missing or unparseable, and logs a warning.
 fn parse_app_event_time(
-    field: Option<&EventTime>,
+    field: Option<&EventDateTime>,
     event_id: &str,
     which: &str,
 ) -> Option<DateTime<Utc>> {
@@ -607,8 +550,7 @@ pub(crate) fn delete_event(
     calendar_id: &str,
     event_id: &str,
 ) -> Result<(), AppError> {
-    let api_base = api_base_of(provider);
-    let url_str = build_events_url(&api_base, calendar_id, Some(event_id))?.to_string();
+    let url_str = events_url(provider, calendar_id, Some(event_id))?;
 
     let response = execute_authorized_raw(provider, backoff, now, &|token| {
         provider.http().delete(url_str.as_str()).bearer_auth(token)
@@ -616,12 +558,12 @@ pub(crate) fn delete_event(
 
     let status_u16 = response.status().as_u16();
 
-    if status_u16 == 204 || status_u16 == 404 {
+    if response.status() == StatusCode::NOT_FOUND {
         return Ok(());
     }
 
     if !response.status().is_success() {
-        return Err(http_status_err(status_u16));
+        return Err(http_status_err(status_u16, None));
     }
 
     Ok(())
@@ -635,44 +577,44 @@ fn map_write_response(
     calendar_id: &str,
     json: serde_json::Value,
 ) -> Result<ExternalEvent, AppError> {
-    let item: EventItem = serde_json::from_value(json).map_err(parse_err)?;
+    let item: EventItem = parse_json(json)?;
     map_event(calendar_id, &item).ok_or_else(|| {
         AppError::CalendarSync("Google API response missing required event fields".into())
     })
 }
 
-/// Timed events serialize `start`/`end` as `dateTime` (UTC). All-day events
-/// serialize them as `date` — Google's exclusive-end convention — converting the
-/// UTC instants back through the machine's local zone so the dates round-trip
-/// exactly what the all-day pull produced (`parse_event_datetime`). A `null`
-/// description clears the field (merge-patch semantics on update).
-fn user_event_body(payload: &UserEventPayload) -> serde_json::Value {
-    let (start, end) = if payload.all_day {
-        let start_date = payload
-            .start
-            .with_timezone(&Local)
-            .format("%Y-%m-%d")
-            .to_string();
-        let end_date = payload
-            .end
-            .with_timezone(&Local)
-            .format("%Y-%m-%d")
-            .to_string();
-        (
-            serde_json::json!({ "date": start_date }),
-            serde_json::json!({ "date": end_date }),
-        )
+/// Formats the instant as a `DATE_FORMAT` date in the machine's local zone.
+fn local_date_string(instant: DateTime<Utc>) -> String {
+    instant
+        .with_timezone(&Local)
+        .format(DATE_FORMAT)
+        .to_string()
+}
+
+/// Builds the `start` or `end` value of an event body.
+///
+/// An all-day value is a `date` in the machine's local zone, so the date round-trips what the
+/// all-day pull produced (`parse_event_datetime`). Google reads the `end` date as exclusive.
+///
+/// A timed value is a `dateTime` in RFC 3339 with `timeZone` set to `TIME_ZONE_UTC`.
+fn event_time_value(instant: DateTime<Utc>, all_day: bool) -> serde_json::Value {
+    if all_day {
+        serde_json::json!({ "date": local_date_string(instant) })
     } else {
-        (
-            serde_json::json!({ "dateTime": payload.start.to_rfc3339(), "timeZone": "UTC" }),
-            serde_json::json!({ "dateTime": payload.end.to_rfc3339(), "timeZone": "UTC" }),
-        )
-    };
+        serde_json::json!({ "dateTime": instant.to_rfc3339(), "timeZone": TIME_ZONE_UTC })
+    }
+}
+
+/// Builds the JSON body that creates or updates a user event.
+/// No chunk marker is written: the event belongs to the user.
+///
+/// `payload.all_day` selects the form of `start` and `end`: see `event_time_value`.
+fn user_event_body(payload: &UserEventPayload) -> serde_json::Value {
     serde_json::json!({
         "summary": payload.title,
         "description": payload.description,
-        "start": start,
-        "end": end,
+        "start": event_time_value(payload.start, payload.all_day),
+        "end": event_time_value(payload.end, payload.all_day),
     })
 }
 
@@ -691,8 +633,7 @@ fn send_user_event_request(
     event_id: Option<&str>,
     payload: &UserEventPayload,
 ) -> Result<ExternalEvent, AppError> {
-    let api_base = api_base_of(provider);
-    let url_str = build_events_url(&api_base, calendar_id, event_id)?.to_string();
+    let url_str = events_url(provider, calendar_id, event_id)?;
     let body = user_event_body(payload);
     let json = send_authorized(provider, backoff, now, &|token| {
         let req = if event_id.is_some() {
@@ -729,13 +670,13 @@ pub(crate) fn update_user_event(
     send_user_event_request(provider, backoff, now, calendar_id, Some(event_id), payload)
 }
 
-/// One definition for every endpoint builder in this module.
-fn api_base_of(provider: &GoogleCalendarSync) -> String {
-    provider
-        .endpoints()
-        .api_base_url
-        .trim_end_matches('/')
-        .to_owned()
+fn api_base_of(provider: &GoogleCalendarSync) -> &str {
+    provider.endpoints().api_base_url.trim_end_matches('/')
+}
+
+/// `api_base` must not end with a slash; `api_base_of` trims it.
+fn calendars_url(api_base: &str) -> String {
+    format!("{api_base}/calendars")
 }
 
 /// Builds the URL of the events of `calendar_id`, or of the event `event_id` when it is `Some`.
@@ -749,7 +690,7 @@ fn build_events_url(
     calendar_id: &str,
     event_id: Option<&str>,
 ) -> Result<url::Url, AppError> {
-    let mut url = url::Url::parse(&format!("{api_base}/calendars"))
+    let mut url = url::Url::parse(&calendars_url(api_base))
         .map_err(|e| AppError::CalendarSync(format!("internal: invalid API base URL: {e}")))?;
     {
         let mut segments = url.path_segments_mut().map_err(|()| {
@@ -763,18 +704,45 @@ fn build_events_url(
     Ok(url)
 }
 
-/// Shared by [`list_events`] and [`list_app_calendar_events`].
-fn events_url_and_range(
+fn events_url(
     provider: &GoogleCalendarSync,
+    calendar_id: &str,
+    event_id: Option<&str>,
+) -> Result<String, AppError> {
+    Ok(build_events_url(api_base_of(provider), calendar_id, event_id)?.to_string())
+}
+
+/// Fetches the events of `calendar_id` between `start` and `end`.
+/// Gives the items of all pages, each parsed as `T`.
+/// `singleEvents=true` makes recurring events arrive pre-expanded.
+///
+/// `start` and `end` are sent as UTC RFC 3339 with whole seconds, and `extra_query` is appended
+/// to the query.
+///
+/// Gives `AppError::CalendarSync` for an invalid API base and for the first failed page request or
+/// parse.
+///
+/// Blocks the thread with `std::thread::sleep` while `execute_authorized_raw` retries a response.
+fn fetch_events_in_range<T: serde::de::DeserializeOwned>(
+    provider: &GoogleCalendarSync,
+    backoff: &BackoffPolicy,
+    now: DateTime<Utc>,
     calendar_id: &str,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-) -> Result<(String, String, String), AppError> {
-    let api_base = api_base_of(provider);
-    let events_url_str = build_events_url(&api_base, calendar_id, None)?.to_string();
-    let start_str = start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let end_str = end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    Ok((events_url_str, start_str, end_str))
+    extra_query: &[(&str, &str)],
+) -> Result<Vec<T>, AppError> {
+    let url = events_url(provider, calendar_id, None)?;
+    let time_min = start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let time_max = end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut query = vec![
+        ("singleEvents", "true"),
+        ("timeMin", time_min.as_str()),
+        ("timeMax", time_max.as_str()),
+        ("maxResults", EVENTS_LIST_MAX_RESULTS),
+    ];
+    query.extend_from_slice(extra_query);
+    fetch_all_pages::<T>(provider, backoff, now, &url, &query)
 }
 
 mod batch;

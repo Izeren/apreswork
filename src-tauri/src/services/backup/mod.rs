@@ -21,6 +21,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
+use crate::db::sqlite::UPSERT_CONFIG_SQL;
 use crate::error::AppError;
 use crate::traits::backup::{BackupTarget, RemoteBackupMeta};
 use crate::traits::storage::Store;
@@ -33,8 +34,16 @@ pub const KEY_BACKUP_INTERVAL_MINUTES: &str = "backup_interval_minutes";
 pub const KEY_LAST_EXPORT_AT: &str = "last_export_at";
 /// Last export/restore problem for the Settings card.
 pub const KEY_LAST_BACKUP_ERROR: &str = "last_backup_error";
+/// Value of [`KEY_LAST_BACKUP_ERROR`] when there is no error.
+pub const BACKUP_ERROR_CLEARED: &str = "";
+
+/// Maximum wait for the final export at a graceful exit and at a profile switch.
+pub const FINAL_EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const DEFAULT_INTERVAL_MINUTES: i64 = 5;
+const MIN_INTERVAL_MINUTES: i64 = 1;
+const BACKUP_ENABLED_VALUE: &str = "true";
+const BACKUP_DISABLED_VALUE: &str = "false";
 
 /// How often the background thread re-evaluates the export gates.
 pub const BACKUP_TIMER_POLL: Duration = Duration::from_secs(60);
@@ -65,8 +74,21 @@ fn parse_rfc3339_utc(s: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-/// Read backup bookkeeping. Lenient like sync status: unparseable timestamps
-/// read as `None`, blank error strings read as `None`.
+fn backup_enabled(store: &dyn Store) -> Result<bool, AppError> {
+    Ok(store.get_config_value(KEY_BACKUP_ENABLED)?.as_deref() == Some(BACKUP_ENABLED_VALUE))
+}
+
+/// A missing key or text that is not RFC 3339 gives `None`. A storage read failure gives
+/// `AppError::Database`.
+fn last_export_at(store: &dyn Store) -> Result<Option<DateTime<Utc>>, AppError> {
+    Ok(store
+        .get_config_value(KEY_LAST_EXPORT_AT)?
+        .as_deref()
+        .and_then(parse_rfc3339_utc))
+}
+
+/// Lenient like sync status: unparseable timestamps read as `None`, blank error strings read as
+/// `None`.
 ///
 /// # Errors
 ///
@@ -76,11 +98,8 @@ pub fn get_backup_status(
     target: &dyn BackupTarget,
     restore_notice: Option<&str>,
 ) -> Result<BackupStatus, AppError> {
-    let enabled = store.get_config_value(KEY_BACKUP_ENABLED)?.as_deref() == Some("true");
-    let last_export_at = store
-        .get_config_value(KEY_LAST_EXPORT_AT)?
-        .as_deref()
-        .and_then(parse_rfc3339_utc);
+    let enabled = backup_enabled(store)?;
+    let last_export_at = last_export_at(store)?;
     let last_backup_error = store
         .get_config_value(KEY_LAST_BACKUP_ERROR)?
         .filter(|s| !s.trim().is_empty());
@@ -109,7 +128,14 @@ pub fn set_backup_enabled(
             "Connect Google before enabling backup.".into(),
         ));
     }
-    store.set_config_value(KEY_BACKUP_ENABLED, if enabled { "true" } else { "false" })
+    store.set_config_value(
+        KEY_BACKUP_ENABLED,
+        if enabled {
+            BACKUP_ENABLED_VALUE
+        } else {
+            BACKUP_DISABLED_VALUE
+        },
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,7 +178,7 @@ pub fn export_now(
     match export_inner(store, target, work_dir, now) {
         Ok(ExportOutcome::Uploaded) => {
             store.set_config_value(KEY_LAST_EXPORT_AT, &now.to_rfc3339())?;
-            store.set_config_value(KEY_LAST_BACKUP_ERROR, "")?;
+            store.set_config_value(KEY_LAST_BACKUP_ERROR, BACKUP_ERROR_CLEARED)?;
             Ok(ExportOutcome::Uploaded)
         }
         Ok(ExportOutcome::SkippedStaleRemote) => {
@@ -205,7 +231,7 @@ fn interval_minutes(store: &dyn Store) -> Result<i64, AppError> {
     Ok(store
         .get_config_value(KEY_BACKUP_INTERVAL_MINUTES)?
         .and_then(|s| s.trim().parse::<i64>().ok())
-        .filter(|m| *m >= 1)
+        .filter(|m| *m >= MIN_INTERVAL_MINUTES)
         .unwrap_or(DEFAULT_INTERVAL_MINUTES))
 }
 
@@ -219,16 +245,13 @@ fn gated_export(
     now: DateTime<Utc>,
     enforce_interval: bool,
 ) -> Result<Option<ExportOutcome>, AppError> {
-    if store.get_config_value(KEY_BACKUP_ENABLED)?.as_deref() != Some("true") {
+    if !backup_enabled(store)? {
         return Ok(None);
     }
     if !target.is_available() {
         return Ok(None);
     }
-    let last_export = store
-        .get_config_value(KEY_LAST_EXPORT_AT)?
-        .as_deref()
-        .and_then(parse_rfc3339_utc);
+    let last_export = last_export_at(store)?;
     if enforce_interval {
         if let Some(last) = last_export {
             if now - last < chrono::Duration::minutes(interval_minutes(store)?) {
@@ -305,6 +328,15 @@ pub enum RestoreOutcome {
     Failed(String),
 }
 
+fn stage_verified_archive(bytes: &[u8], profile_dir: &Path) -> Result<PathBuf, AppError> {
+    archive::extract_and_verify(bytes, profile_dir, crate::db::migrations::current_version())
+}
+
+/// A removal error is ignored, because the caller reports the first error.
+fn discard_staged(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
 /// Backup-wins restore check, run during profile activation BEFORE the store
 /// opens. It replaces the local database when backup is enabled and the remote backup is newer,
 /// and gives [`RestoreOutcome::Skipped`] when it does not try.
@@ -321,7 +353,9 @@ pub fn restore_check(
         return RestoreOutcome::Skipped(RestoreSkipReason::NotConnected);
     }
     let db_path = profile_dir.join(archive::DB_ENTRY_NAME);
-    if archive::read_local_config_value(&db_path, KEY_BACKUP_ENABLED).as_deref() != Some("true") {
+    if archive::read_local_config_value(&db_path, KEY_BACKUP_ENABLED).as_deref()
+        != Some(BACKUP_ENABLED_VALUE)
+    {
         return RestoreOutcome::Skipped(RestoreSkipReason::BackupDisabled);
     }
     let remote = match target.get_meta(now) {
@@ -341,16 +375,12 @@ pub fn restore_check(
         Ok(bytes) => bytes,
         Err(e) => return RestoreOutcome::Failed(format!("backup download failed: {e}")),
     };
-    let verified = match archive::extract_and_verify(
-        &zip_bytes,
-        profile_dir,
-        crate::db::migrations::current_version(),
-    ) {
+    let verified = match stage_verified_archive(&zip_bytes, profile_dir) {
         Ok(path) => path,
         Err(e) => return RestoreOutcome::Failed(e.to_string()),
     };
     if let Err(e) = archive::swap_in_database(profile_dir, &verified) {
-        let _ = fs::remove_file(&verified);
+        discard_staged(&verified);
         return RestoreOutcome::Failed(e.to_string());
     }
     RestoreOutcome::Restored {
@@ -389,26 +419,16 @@ pub fn stage_import(
 ) -> Result<(), AppError> {
     let bytes = fs::read(zip_path)
         .map_err(|e| AppError::Backup(format!("could not read import file: {e}")))?;
-    let verified = archive::extract_and_verify(
-        &bytes,
-        profile_dir,
-        crate::db::migrations::current_version(),
-    )?;
+    let verified = stage_verified_archive(&bytes, profile_dir)?;
     if let Err(e) = stamp_last_mutation(&verified, now) {
-        let _ = fs::remove_file(&verified);
+        discard_staged(&verified);
         return Err(e);
     }
     let pending = profile_dir.join(archive::PENDING_IMPORT);
-    if pending.exists() {
-        if let Err(e) = fs::remove_file(&pending) {
-            let _ = fs::remove_file(&verified);
-            return Err(AppError::Backup(format!(
-                "could not clear a previously staged import: {e}"
-            )));
-        }
-    }
-    fs::rename(&verified, &pending)
-        .map_err(|e| AppError::Backup(format!("could not stage import: {e}")))
+    fs::rename(&verified, &pending).map_err(|e| {
+        discard_staged(&verified);
+        AppError::Backup(format!("could not stage import: {e}"))
+    })
 }
 
 /// Writes `now` as the `last_mutation` of the staged database at `db_path`. A database that
@@ -417,8 +437,8 @@ fn stamp_last_mutation(db_path: &Path, now: DateTime<Utc>) -> Result<(), AppErro
     let conn = rusqlite::Connection::open(db_path)
         .map_err(|e| AppError::Backup(format!("could not open staged import: {e}")))?;
     conn.execute(
-        "INSERT OR REPLACE INTO config (key, value) VALUES ('last_mutation', ?1)",
-        rusqlite::params![now.to_rfc3339()],
+        UPSERT_CONFIG_SQL,
+        rusqlite::params![archive::KEY_LAST_MUTATION, now.to_rfc3339()],
     )
     .map_err(|e| AppError::Backup(format!("could not stamp staged import: {e}")))?;
     Ok(())
@@ -503,8 +523,11 @@ pub fn export_on_exit(
     });
     match receiver.recv_timeout(timeout) {
         Ok(result) => log_outcome("exit", result),
-        Err(_) => {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             log::warn!("backup: exit export timed out — the interval timer bounds the loss");
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            log::warn!("backup: exit export thread ended without a result");
         }
     }
 }

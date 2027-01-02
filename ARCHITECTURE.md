@@ -139,6 +139,7 @@ graph LR
             t_scheduler["scheduling.rs<br/><i>Scheduler trait, ScheduleInput,<br/>ScheduleResult, ScheduleWarning,<br/>WarningKind, AvailableSlot,<br/>scheduling_order</i>"]
             t_calendar["calendar_sync.rs<br/><i>CalendarSync trait,<br/>AuthStatus, ExternalCalendar,<br/>ExternalEvent, RemoteChunkEvent,<br/>SyncOp, SyncOpResult,<br/>ChunkEventPayload, UserEventPayload</i>"]
             t_backup["backup.rs<br/><i>BackupTarget trait,<br/>RemoteBackupMeta</i>"]
+            t_clock["clock.rs<br/><i>ClockProvider trait,<br/>SystemClock</i>"]
         end
 
         subgraph db["db/"]

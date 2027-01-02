@@ -10,8 +10,7 @@
 //! Token contents are NEVER logged or included in error messages.
 //!
 //! [`StoredToken`] is the transient token returned by the OAuth exchange worker
-//! (production code). [`TokenFile`] is the legacy on-disk type that
-//! `google_token` unit tests use.
+//! (production code).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -26,6 +25,9 @@ use crate::error::AppError;
 ///
 /// Every call site must use this constant — never a string literal.
 pub(crate) const KEYRING_SERVICE: &str = "com.apreswork.app";
+
+/// Text before the profile id in the keyring username of a profile.
+pub(crate) const KEYRING_USERNAME_PREFIX: &str = "google-oauth:";
 
 /// Keyring username for the app-wide Google OAuth client credentials entry.
 pub(crate) const CLIENT_CREDS_KEY: &str = "google-client-creds";
@@ -56,41 +58,59 @@ pub struct KeyringStore {
     entry: Arc<keyring::Entry>,
 }
 
+/// Profile id of the keyring key when the token path gives no profile id.
+const DEFAULT_PROFILE_ID: &str = "default";
+
 /// Derive the (service, username) keyring key from a token file path.
 ///
 /// The profile id is the parent directory's basename, giving each profile its
 /// own keyring entry without threading the profile id through the call stack.
-/// A path with no parent basename, or with one that is not UTF-8, uses the
-/// profile id `default`.
+/// A path with no parent basename, or with one that is not UTF-8, uses
+/// `DEFAULT_PROFILE_ID`.
 /// **This is the single key-derivation policy — all call sites must use it.**
 pub(crate) fn keyring_key(path: &Path) -> (String, String) {
     let profile_id = path
         .parent()
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
-        // "default" is unreachable with the current profile path structure
+        // `DEFAULT_PROFILE_ID` is unreachable with the current profile path structure
         // (profiles/<uuid>/google_auth.json always has a usable parent basename).
-        .unwrap_or("default");
+        .unwrap_or(DEFAULT_PROFILE_ID);
     (
         KEYRING_SERVICE.to_owned(),
-        format!("google-oauth:{profile_id}"),
+        format!("{KEYRING_USERNAME_PREFIX}{profile_id}"),
     )
 }
 
-/// User-actionable message for a [`keyring::Error`].
+/// Message for a keyring that the app cannot use.
+pub(crate) const KEYRING_UNAVAILABLE_MESSAGE: &str =
+    "keyring unavailable — ensure Secret Service / kwallet (Linux), \
+     Keychain (macOS), or Credential Manager (Windows) is running \
+     and this app has permission to access it";
+
+/// Message for a keyring error that does not show an unavailable keyring.
+pub(crate) const KEYRING_DETAILS_OMITTED_MESSAGE: &str =
+    "keyring error (details omitted to protect credentials)";
+
+pub(crate) const STORED_CREDENTIAL_UNREADABLE_MESSAGE: &str =
+    "stored credential is unreadable — disconnect and reconnect Google Calendar";
+
+#[cfg(test)]
+const TOKEN_FILE_UNREADABLE_MESSAGE: &str =
+    "stored token file is unreadable — disconnect and reconnect";
+
+/// The text that the user sees for `err`.
+/// `NoStorageAccess` and `PlatformFailure` give [`KEYRING_UNAVAILABLE_MESSAGE`].
+/// Every other variant gives [`KEYRING_DETAILS_OMITTED_MESSAGE`].
 ///
 /// The underlying OS error is discarded — it can contain storage-layer details
 /// that might reveal credential context in adversarial scenarios.
 fn keyring_error_message(err: &keyring::Error) -> String {
     match err {
         keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_) => {
-            "keyring unavailable — ensure Secret Service / kwallet (Linux), \
-             Keychain (macOS), or Credential Manager (Windows) is running \
-             and this app has permission to access it"
-                .to_owned()
+            KEYRING_UNAVAILABLE_MESSAGE.to_owned()
         }
-        keyring::Error::NoEntry => "keyring: no entry found".to_owned(),
-        _ => "keyring error (details omitted to protect credentials)".to_owned(),
+        _ => KEYRING_DETAILS_OMITTED_MESSAGE.to_owned(),
     }
 }
 
@@ -101,9 +121,9 @@ pub(crate) fn map_keyring_error(err: &keyring::Error) -> AppError {
 /// Load and deserialize a blob from the OS keyring entry.
 ///
 /// Returns `Ok(None)` when the entry does not exist yet. Returns
-/// [`AppError::CalendarSync`] when the keyring is unavailable, or with the text
-/// `corrupt_msg` when the stored blob cannot be deserialized. The raw blob is
-/// never included in the error message.
+/// [`AppError::CalendarSync`] when the keyring fails, for example when it is
+/// unavailable, or with the text `corrupt_msg` when the stored blob cannot be
+/// deserialized. The raw blob is never included in the error message.
 pub(crate) fn load_blob<T: DeserializeOwned>(
     entry: &keyring::Entry,
     corrupt_msg: &str,
@@ -120,8 +140,9 @@ pub(crate) fn load_blob<T: DeserializeOwned>(
 
 /// Serialize a value and write it to the OS keyring entry.
 ///
-/// Returns [`AppError::CalendarSync`] when the keyring is unavailable, or with
-/// the text `serialize_err_msg` when `data` cannot be serialized.
+/// Returns [`AppError::CalendarSync`] when the keyring fails, for example when it
+/// is unavailable, or with the text `serialize_err_msg` when `data` cannot be
+/// serialized.
 pub(crate) fn save_blob<T: Serialize>(
     entry: &keyring::Entry,
     data: &T,
@@ -130,6 +151,15 @@ pub(crate) fn save_blob<T: Serialize>(
     let json = serde_json::to_string(data)
         .map_err(|_| AppError::CalendarSync(serialize_err_msg.to_owned()))?;
     entry.set_password(&json).map_err(|e| map_keyring_error(&e))
+}
+
+/// Opens the handle of the keyring entry for `service` and `username`, without a
+/// read of the stored value. Returns [`AppError::CalendarSync`] when the platform
+/// keyring rejects `service` or `username` (for example, a length limit).
+fn keyring_entry(service: &str, username: &str) -> Result<Arc<keyring::Entry>, AppError> {
+    keyring::Entry::new(service, username)
+        .map(Arc::new)
+        .map_err(|e| map_keyring_error(&e))
 }
 
 impl KeyringStore {
@@ -143,9 +173,8 @@ impl KeyringStore {
     /// service or username values (e.g., exceeds length limits).
     pub fn for_token_path(token_path: &Path) -> Result<Self, AppError> {
         let (service, username) = keyring_key(token_path);
-        let entry = keyring::Entry::new(&service, &username).map_err(|e| map_keyring_error(&e))?;
         Ok(Self {
-            entry: Arc::new(entry),
+            entry: keyring_entry(&service, &username)?,
         })
     }
 
@@ -164,19 +193,16 @@ impl KeyringStore {
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::CalendarSync`] when the keyring is unavailable or
-    /// the stored blob cannot be deserialized.
+    /// Returns [`AppError::CalendarSync`] when the keyring fails, for example
+    /// when it is unavailable, or the stored blob cannot be deserialized.
     pub fn load(&self) -> Result<Option<PersistedCredential>, AppError> {
-        load_blob(
-            &self.entry,
-            "stored credential is unreadable — disconnect and reconnect Google Calendar",
-        )
+        load_blob(&self.entry, STORED_CREDENTIAL_UNREADABLE_MESSAGE)
     }
 
     /// # Errors
     ///
-    /// Returns [`AppError::CalendarSync`] when the keyring is unavailable or the
-    /// credential cannot be serialized.
+    /// Returns [`AppError::CalendarSync`] when the keyring fails, for example when
+    /// it is unavailable, or the credential cannot be serialized.
     pub fn save(&self, cred: &PersistedCredential) -> Result<(), AppError> {
         save_blob(&self.entry, cred, "cannot serialize credential")
     }
@@ -185,7 +211,8 @@ impl KeyringStore {
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::CalendarSync`] when the keyring is unavailable.
+    /// Returns [`AppError::CalendarSync`] when the keyring fails, for example when
+    /// it is unavailable.
     pub fn delete(&self) -> Result<(), AppError> {
         match self.entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
@@ -213,10 +240,8 @@ impl ClientCredentialStore {
     /// Returns [`AppError::CalendarSync`] if the platform keyring rejects the
     /// key values (for example, exceeds length limits).
     pub fn new() -> Result<Self, AppError> {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, CLIENT_CREDS_KEY)
-            .map_err(|e| map_keyring_error(&e))?;
         Ok(Self {
-            entry: Arc::new(entry),
+            entry: keyring_entry(KEYRING_SERVICE, CLIENT_CREDS_KEY)?,
         })
     }
 
@@ -266,26 +291,16 @@ impl TokenFile {
                 .map(Some)
                 .map_err(|_| {
                     AppError::CalendarSync(format!(
-                        "stored token file is unreadable — disconnect and reconnect \
-                         (path: {})",
+                        "{TOKEN_FILE_UNREADABLE_MESSAGE} (path: {})",
                         self.path.display()
                     ))
                 }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(AppError::CalendarSync(format!(
-                "cannot read token file {}: {}",
-                self.path.display(),
-                e.kind()
-            ))),
+            Err(e) => Err(token_file_io_error("read", &self.path, &e)),
         }
     }
 
     /// Writes `token` to the token file.
-    ///
-    /// On unix, a new file is created with mode `UNIX_TOKEN_FILE_MODE` at open
-    /// time, and an existing file keeps its mode. On non-unix platforms a plain
-    /// create is used (per-user `%APPDATA%` ACLs protect the directory, per
-    /// DESIGN.md §8.3).
     ///
     /// # Errors
     ///
@@ -307,11 +322,7 @@ impl TokenFile {
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(AppError::CalendarSync(format!(
-                "cannot delete token file {}: {}",
-                self.path.display(),
-                e.kind()
-            ))),
+            Err(e) => Err(token_file_io_error("delete", &self.path, &e)),
         }
     }
 
@@ -336,31 +347,30 @@ impl TokenFile {
                     e.kind()
                 ))
             })?;
-        file.write_all(data).map_err(|e| {
-            AppError::CalendarSync(format!(
-                "cannot write token file {}: {}",
-                self.path.display(),
-                e.kind()
-            ))
-        })
+        file.write_all(data)
+            .map_err(|e| token_file_io_error("write", &self.path, &e))
     }
 
-    /// Replaces the contents of the token file with `data`. Returns
+    /// Replaces the contents of the token file with `data`. Per-user `%APPDATA%`
+    /// ACLs protect the directory (DESIGN.md §8.3). Returns
     /// [`AppError::CalendarSync`] when the write fails.
     #[cfg(not(unix))]
     fn write_contents(&self, data: &[u8]) -> Result<(), AppError> {
-        std::fs::write(&self.path, data).map_err(|e| {
-            AppError::CalendarSync(format!(
-                "cannot write token file {}: {}",
-                self.path.display(),
-                e.kind()
-            ))
-        })
+        std::fs::write(&self.path, data).map_err(|e| token_file_io_error("write", &self.path, &e))
     }
 }
 
-/// Shared test infrastructure for `google_token` consumers.
-///
+/// Error for a failed `action` (a verb, for example `read`) on the token file at
+/// `path`. The message holds only the path and the error kind.
+#[cfg(test)]
+fn token_file_io_error(action: &str, path: &Path, e: &std::io::Error) -> AppError {
+    AppError::CalendarSync(format!(
+        "cannot {action} token file {}: {}",
+        path.display(),
+        e.kind()
+    ))
+}
+
 /// Exposes the parameterized credential double and its factory so that other
 /// test modules (e.g. `google::tests`) can reuse them without duplicating the
 /// implementation.
@@ -453,6 +463,13 @@ mod tests {
     };
     use crate::error::AppError;
 
+    #[cfg(unix)]
+    const PERMISSION_BITS: u32 = 0o777;
+    #[cfg(unix)]
+    const SHARED_READ_MODE: u32 = 0o644;
+    const KEY_LENGTH_LIMIT: u32 = 10;
+
+    /// Fixture credential with a refresh token and a fixed expiry.
     fn sample_cred() -> PersistedCredential {
         PersistedCredential {
             refresh_token: Some("rt-test".to_owned()),
@@ -504,9 +521,7 @@ mod tests {
         ] {
             let msg = keyring_error_message(&err);
             assert!(
-                ["Secret Service", "Keychain", "Credential Manager"]
-                    .iter()
-                    .any(|s| msg.contains(s)),
+                msg.contains(super::KEYRING_UNAVAILABLE_MESSAGE),
                 "message should name platform keyring services: {msg}"
             );
             assert!(
@@ -531,15 +546,10 @@ mod tests {
     }
 
     #[test]
-    fn keyring_error_message_no_entry_arm() {
-        let msg = keyring_error_message(&keyring::Error::NoEntry);
-        assert!(msg.contains("no entry"), "NoEntry arm: {msg}");
-    }
-
-    #[test]
     fn keyring_error_message_unknown_variant_arm() {
-        let msg = keyring_error_message(&keyring::Error::TooLong("key".to_owned(), 10));
-        assert!(msg.contains("omitted"), "_ arm: {msg}");
+        let msg =
+            keyring_error_message(&keyring::Error::TooLong("key".to_owned(), KEY_LENGTH_LIMIT));
+        assert_eq!(msg, super::KEYRING_DETAILS_OMITTED_MESSAGE, "_ arm");
     }
 
     #[test]
@@ -548,8 +558,11 @@ mod tests {
         let path = dir.path().join("google_auth.json");
         let (svc, user) = keyring_key(&path);
         let _store = KeyringStore::for_token_path(&path).expect("keyring entry");
-        assert_eq!(svc, "com.apreswork.app");
-        assert!(user.starts_with("google-oauth:"), "username: {user}");
+        assert_eq!(svc, super::KEYRING_SERVICE);
+        assert!(
+            user.starts_with(super::KEYRING_USERNAME_PREFIX),
+            "username: {user}"
+        );
     }
 
     #[test]
@@ -571,12 +584,12 @@ mod tests {
             .load()
             .err()
             .expect("expected Err for corrupt raw data");
-        let msg = err.to_string();
-        assert!(
-            msg.starts_with("Calendar sync error:"),
-            "expected CalendarSync variant, got: {msg}"
-        );
-        assert!(msg.contains("unreadable"), "error: {msg}");
+        match err {
+            AppError::CalendarSync(msg) => {
+                assert_eq!(msg, super::STORED_CREDENTIAL_UNREADABLE_MESSAGE);
+            }
+            other => panic!("expected CalendarSync error, got: {other:?}"),
+        }
     }
 
     #[test]
@@ -648,8 +661,8 @@ mod tests {
                     "error must NOT contain token file contents: {msg}"
                 );
                 assert!(
-                    msg.contains("unreadable"),
-                    "error should mention 'unreadable': {msg}"
+                    msg.contains(super::TOKEN_FILE_UNREADABLE_MESSAGE),
+                    "error should name the unreadable token file: {msg}"
                 );
             }
             other => panic!("expected CalendarSync error, got: {other:?}"),
@@ -697,35 +710,55 @@ mod tests {
         let tf = TokenFile::new(path.clone());
         tf.save(&sample_token()).expect("save");
         let meta = std::fs::metadata(&path).expect("metadata");
-        let mode = meta.permissions().mode() & 0o777;
+        let mode = meta.permissions().mode() & PERMISSION_BITS;
         assert_eq!(
             mode, UNIX_TOKEN_FILE_MODE,
             "expected mode 0600, got {mode:#o}"
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn load_non_notfound_error_returns_err() {
-        // A directory at the token path makes read_to_string fail with a kind
-        // other than NotFound, exercising the fallthrough Err branch.
+    fn save_keeps_mode_of_existing_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("token.json");
+        std::fs::write(&path, b"").expect("create file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(SHARED_READ_MODE))
+            .expect("set mode");
+        TokenFile::new(path.clone())
+            .save(&sample_token())
+            .expect("save");
+        let meta = std::fs::metadata(&path).expect("metadata");
+        assert_eq!(
+            meta.permissions().mode() & PERMISSION_BITS,
+            SHARED_READ_MODE
+        );
+    }
+
+    /// A `TokenFile` whose path is a directory, so file operations on it fail with a kind other
+    /// than `NotFound`. The directory exists while the returned `TempDir` lives. Panics when the
+    /// temporary directory or the directory at the path cannot be created.
+    fn token_file_at_directory() -> (tempfile::TempDir, TokenFile) {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("dir_not_a_file");
         std::fs::create_dir(&path).expect("create dir");
-        let tf = TokenFile::new(path);
+        (dir, TokenFile::new(path))
+    }
+
+    #[test]
+    fn load_non_notfound_error_returns_err() {
+        // Fallthrough Err branch of load: see token_file_at_directory.
+        let (_dir, tf) = token_file_at_directory();
         let err = tf.load().err().expect("expected Err");
         assert!(matches!(err, AppError::CalendarSync(_)));
     }
 
     #[test]
     fn delete_non_notfound_error_returns_err() {
-        // A directory at the token path makes remove_file fail with a
-        // kind other than NotFound (EISDIR on Linux, EPERM on macOS).
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("dir_not_a_file");
-        std::fs::create_dir(&path).expect("create dir");
-        // Put a file inside so the directory cannot be removed as a dir either.
-        std::fs::write(path.join("inner"), b"x").expect("write inner");
-        let tf = TokenFile::new(path);
+        // Fallthrough Err branch of delete (EISDIR on Linux, EPERM on macOS):
+        // see token_file_at_directory.
+        let (_dir, tf) = token_file_at_directory();
         let err = tf.delete().expect_err("expected Err");
         assert!(matches!(err, AppError::CalendarSync(_)));
     }

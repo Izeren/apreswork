@@ -147,7 +147,7 @@ pub trait ChunkStore {
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure.
-    fn get_all_fixed_and_completed(&self) -> Result<Vec<Chunk>, AppError>;
+    fn get_fixed_or_completed_chunks(&self) -> Result<Vec<Chunk>, AppError>;
 
     /// Excludes completed chunks — completed chunks must never be unlocked.
     ///
@@ -503,8 +503,7 @@ pub trait Store:
     ///
     /// Returns [`AppError::Database`] on storage failure or when the backend
     /// does not support snapshots.
-    fn vacuum_into(&self, dest: &std::path::Path) -> Result<(), AppError> {
-        let _ = dest;
+    fn vacuum_into(&self, _dest: &std::path::Path) -> Result<(), AppError> {
         Err(AppError::Database(
             "database snapshot is not supported by this store".into(),
         ))

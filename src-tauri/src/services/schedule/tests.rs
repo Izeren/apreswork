@@ -6,6 +6,7 @@ use test_case::test_case;
 
 use super::{create_schedule, delete_schedule, get_schedule, list_schedules, update_schedule};
 
+use crate::db::sqlite::SqliteStore;
 use crate::domain::enums::TaskStatus;
 use crate::domain::inputs::{CreateScheduleInput, ScheduleWindowInput, UpdateScheduleInput};
 use crate::domain::models::{RecurringTemplate, Schedule, ScheduleWindow, Task};
@@ -16,9 +17,18 @@ use crate::test_support::{
 };
 use crate::traits::storage::{ConfigStore, RecurringTemplateStore, ScheduleStore, TaskStore};
 
-/// Shorthand: `hm(18, 30)` -> `NaiveTime 18:30:00`
-fn hm(h: u32, m: u32) -> NaiveTime {
-    NaiveTime::from_hms_opt(h, m, 0).expect("valid time")
+/// Returns the time at the start of hour `h`.
+/// Panics when `h` is not a valid hour of the day.
+fn hour(h: u32) -> NaiveTime {
+    NaiveTime::from_hms_opt(h, 0, 0).expect("valid time")
+}
+
+fn custom_window_start() -> NaiveTime {
+    hour(CUSTOM_WINDOW_START_HOUR)
+}
+
+fn custom_window_end(minutes: i64) -> NaiveTime {
+    custom_window_start() + chrono::Duration::minutes(minutes)
 }
 
 fn make_window_input(day: Weekday, start: NaiveTime, end: NaiveTime) -> ScheduleWindowInput {
@@ -29,14 +39,28 @@ fn make_window_input(day: Weekday, start: NaiveTime, end: NaiveTime) -> Schedule
     }
 }
 
+/// Returns a create input that `create_schedule` accepts, with a Monday and a Wednesday window.
 fn valid_create_input() -> CreateScheduleInput {
     CreateScheduleInput {
         name: "Evening".to_owned(),
         windows: vec![
-            make_window_input(Weekday::Mon, hm(18, 0), hm(20, 0)),
-            make_window_input(Weekday::Wed, hm(19, 0), hm(21, 0)),
+            make_window_input(
+                Weekday::Mon,
+                hour(FIRST_SLOT_START_HOUR),
+                hour(FIRST_SLOT_END_HOUR),
+            ),
+            make_window_input(
+                Weekday::Wed,
+                hour(SECOND_SLOT_START_HOUR),
+                hour(SECOND_SLOT_END_HOUR),
+            ),
         ],
     }
+}
+
+/// Earlier than `test_now()`, so a missing stamp is visible.
+fn seeded_before_now() -> chrono::DateTime<chrono::Utc> {
+    test_now() - chrono::Duration::days(1)
 }
 
 fn empty_update_input() -> UpdateScheduleInput {
@@ -48,27 +72,67 @@ fn empty_update_input() -> UpdateScheduleInput {
 
 fn single_tue_window(end: NaiveTime) -> UpdateScheduleInput {
     let mut input = empty_update_input();
-    input.windows = Some(vec![make_window_input(Weekday::Tue, hm(19, 0), end)]);
+    input.windows = Some(vec![make_window_input(
+        Weekday::Tue,
+        custom_window_start(),
+        end,
+    )]);
     input
 }
 
-/// A non-default schedule with one Tuesday window. Name is derived from
-/// `id` to satisfy the `schedules.name UNIQUE` constraint when multiple
-/// schedules are seeded in the same test. Kept as a local helper because
-/// it encodes module-specific window shape (Tue 19–21) used across
-/// multiple update/delete tests.
+const SAT_START_HOUR: u32 = 10;
+const SAT_END_HOUR: u32 = 14;
+const EARLY_START_HOUR: u32 = 17;
+const FIRST_SLOT_START_HOUR: u32 = 18;
+const SECOND_SLOT_START_HOUR: u32 = 19;
+const FIRST_SLOT_END_HOUR: u32 = 20;
+const SECOND_SLOT_END_HOUR: u32 = 21;
+const CUSTOM_WINDOW_START_HOUR: u32 = 19;
+const SPLITTABLE_DURATION_MIN: i64 = 180;
+const SPLITTABLE_MIN_CHUNK_MIN: i64 = 90;
+const OVERSIZED_DURATION_MIN: i64 = 90;
+/// The template rows ignore `min_chunk`.
+const NO_MIN_CHUNK_PLACEHOLDER: i64 = 0;
+const RENAME_DURATION_MIN: i64 = 300;
+const RENAME_MIN_CHUNK_MIN: i64 = 200;
+const NO_SPLIT_DURATION_MIN: i64 = 60;
+const NO_SPLIT_MIN_CHUNK_MIN: i64 = 30;
+const AUTO_NO_SPLIT_DURATION_MIN: i64 = 20;
+const AUTO_NO_SPLIT_MIN_CHUNK_MIN: i64 = 30;
+const CUSTOM_WINDOW_MIN: i64 = 120;
+const GROWN_WINDOW_MIN: i64 = 180;
+const SHRUNK_80_MIN: i64 = 80;
+const SHRUNK_50_MIN: i64 = 50;
+const SHRUNK_15_MIN: i64 = 15;
+const DEFAULT_AND_CUSTOM_COUNT: usize = 2;
+const DEFAULT_ONLY_COUNT: usize = 1;
+const SINGLE_WINDOW: usize = 1;
+const TWO_WINDOWS: usize = 2;
+const OTHER_SCHEDULE_ID: &str = "other-sched";
+
+/// Returns `Custom-` followed by `id`.
+/// `schedules.name` is UNIQUE, so tests that seed several schedules need distinct
+/// names.
+fn custom_name(id: &str) -> String {
+    format!("Custom-{id}")
+}
+
+/// Returns a schedule that is not the default, with the name `custom_name(id)` and one Tuesday
+/// window that starts at `custom_window_start()` and lasts `CUSTOM_WINDOW_MIN` minutes. The window
+/// id is `id` followed by `-window-1`. `created_at` and `updated_at` are `seeded_before_now()`. The function stores
+/// nothing, so the caller seeds it.
 fn make_custom_schedule(id: &str) -> Schedule {
-    let now = test_now();
+    let now = seeded_before_now();
     Schedule {
         id: id.to_owned(),
-        name: format!("Custom-{id}"),
+        name: custom_name(id),
         is_default: false,
         windows: vec![ScheduleWindow {
             id: format!("{id}-window-1"),
             schedule_id: id.to_owned(),
             day_of_week: Weekday::Tue,
-            start_time: hm(19, 0),
-            end_time: hm(21, 0),
+            start_time: custom_window_start(),
+            end_time: custom_window_end(CUSTOM_WINDOW_MIN),
         }],
         created_at: now,
         updated_at: now,
@@ -83,7 +147,7 @@ fn create_schedule_happy_path() {
 
     assert_eq!(schedule.name, "Evening");
     assert!(!schedule.is_default);
-    assert_eq!(schedule.windows.len(), 2);
+    assert_eq!(schedule.windows.len(), TWO_WINDOWS);
     assert_eq!(schedule.created_at, test_now());
     assert_eq!(schedule.updated_at, test_now());
 
@@ -93,12 +157,12 @@ fn create_schedule_happy_path() {
     }
 
     assert_eq!(schedule.windows[0].day_of_week, Weekday::Mon);
-    assert_eq!(schedule.windows[0].start_time, hm(18, 0));
-    assert_eq!(schedule.windows[0].end_time, hm(20, 0));
+    assert_eq!(schedule.windows[0].start_time, hour(FIRST_SLOT_START_HOUR));
+    assert_eq!(schedule.windows[0].end_time, hour(FIRST_SLOT_END_HOUR));
 
     assert_eq!(schedule.windows[1].day_of_week, Weekday::Wed);
-    assert_eq!(schedule.windows[1].start_time, hm(19, 0));
-    assert_eq!(schedule.windows[1].end_time, hm(21, 0));
+    assert_eq!(schedule.windows[1].start_time, hour(SECOND_SLOT_START_HOUR));
+    assert_eq!(schedule.windows[1].end_time, hour(SECOND_SLOT_END_HOUR));
 
     let persisted = store.get_schedule(&schedule.id).unwrap().unwrap();
     assert_eq!(persisted.created_at, test_now());
@@ -110,7 +174,7 @@ fn create_schedule_generates_unique_ids() {
     let store = test_store();
     let s1 = create_schedule(&store, valid_create_input(), test_now()).unwrap();
     let mut input2 = valid_create_input();
-    input2.name = "Evening-2".to_owned(); // schedules.name is UNIQUE
+    input2.name = "Evening-2".to_owned();
     let s2 = create_schedule(&store, input2, test_now()).unwrap();
 
     assert_ne!(s1.id, s2.id);
@@ -141,8 +205,16 @@ fn create_schedule_overlapping_windows_rejected() {
     let store = test_store();
     let mut input = valid_create_input();
     input.windows = vec![
-        make_window_input(Weekday::Mon, hm(18, 0), hm(20, 0)),
-        make_window_input(Weekday::Mon, hm(19, 0), hm(21, 0)),
+        make_window_input(
+            Weekday::Mon,
+            hour(FIRST_SLOT_START_HOUR),
+            hour(FIRST_SLOT_END_HOUR),
+        ),
+        make_window_input(
+            Weekday::Mon,
+            hour(SECOND_SLOT_START_HOUR),
+            hour(SECOND_SLOT_END_HOUR),
+        ),
     ];
     let result = create_schedule(&store, input, test_now());
     assert_validation(&result);
@@ -152,7 +224,11 @@ fn create_schedule_overlapping_windows_rejected() {
 fn create_schedule_invalid_window_time_rejected() {
     let store = test_store();
     let mut input = valid_create_input();
-    input.windows = vec![make_window_input(Weekday::Mon, hm(20, 0), hm(18, 0))];
+    input.windows = vec![make_window_input(
+        Weekday::Mon,
+        hour(FIRST_SLOT_END_HOUR),
+        hour(FIRST_SLOT_START_HOUR),
+    )];
     let result = create_schedule(&store, input, test_now());
     assert_validation(&result);
 }
@@ -193,7 +269,7 @@ fn get_schedule_not_found() {
 fn list_schedules_includes_default() {
     let store = test_store();
     let result = list_schedules(&store).expect("should succeed");
-    assert_eq!(result.len(), 1);
+    assert_eq!(result.len(), DEFAULT_ONLY_COUNT);
     assert!(result[0].is_default);
 }
 
@@ -204,7 +280,7 @@ fn list_schedules_includes_custom() {
     seed_schedule(&store, &custom);
 
     let result = list_schedules(&store).expect("should succeed");
-    assert_eq!(result.len(), 2);
+    assert_eq!(result.len(), DEFAULT_AND_CUSTOM_COUNT);
 }
 
 #[test]
@@ -218,8 +294,8 @@ fn update_schedule_name_change() {
 
     let result = update_schedule(&store, "sched-1", input, test_now()).expect("should succeed");
     assert_eq!(result.name, "New Name");
-    assert!(result.updated_at >= custom.updated_at);
-    assert_eq!(result.windows.len(), 1);
+    assert_eq!(result.updated_at, test_now());
+    assert_eq!(result.windows.len(), SINGLE_WINDOW);
     assert_eq!(result.windows[0].day_of_week, Weekday::Tue);
 }
 
@@ -231,18 +307,22 @@ fn update_schedule_window_replace() {
 
     let mut input = empty_update_input();
     input.windows = Some(vec![
-        make_window_input(Weekday::Fri, hm(17, 0), hm(19, 0)),
-        make_window_input(Weekday::Sat, hm(10, 0), hm(14, 0)),
+        make_window_input(
+            Weekday::Fri,
+            hour(EARLY_START_HOUR),
+            hour(SECOND_SLOT_START_HOUR),
+        ),
+        make_window_input(Weekday::Sat, hour(SAT_START_HOUR), hour(SAT_END_HOUR)),
     ]);
 
     let result = update_schedule(&store, "sched-2", input, test_now()).expect("should succeed");
-    assert_eq!(result.windows.len(), 2);
+    assert_eq!(result.windows.len(), TWO_WINDOWS);
     assert_eq!(result.windows[0].day_of_week, Weekday::Fri);
     assert_eq!(result.windows[1].day_of_week, Weekday::Sat);
     assert_ne!(result.windows[0].id, custom.windows[0].id);
 
     let stored = get_schedule(&store, "sched-2").expect("read back");
-    assert_eq!(stored.windows.len(), 2);
+    assert_eq!(stored.windows.len(), TWO_WINDOWS);
     assert_eq!(stored.windows[0].day_of_week, Weekday::Fri);
     assert_eq!(stored.windows[1].day_of_week, Weekday::Sat);
 }
@@ -256,9 +336,9 @@ fn update_schedule_patch_semantics_no_op() {
     let input = empty_update_input();
     let result = update_schedule(&store, "sched-3", input, test_now()).expect("should succeed");
 
-    assert_eq!(result.name, "Custom-sched-3"); // unchanged
-    assert_eq!(result.windows.len(), 1); // unchanged
-    assert!(result.updated_at >= custom.updated_at);
+    assert_eq!(result.name, custom_name("sched-3"));
+    assert_eq!(result.windows.len(), SINGLE_WINDOW);
+    assert_eq!(result.updated_at, test_now());
 }
 
 #[test]
@@ -286,7 +366,7 @@ fn update_default_schedule_same_name_allowed() {
     let id = default_schedule_id(&store);
     let default_name = store.get_schedule(&id).unwrap().unwrap().name;
     let mut input = empty_update_input();
-    input.name = Some(default_name); // same name — should be OK
+    input.name = Some(default_name);
 
     let result = update_schedule(&store, &id, input, test_now());
     assert!(result.is_ok(), "setting same name should be allowed");
@@ -297,7 +377,11 @@ fn update_default_schedule_windows_allowed() {
     let store = test_store();
     let id = default_schedule_id(&store);
     let mut input = empty_update_input();
-    input.windows = Some(vec![make_window_input(Weekday::Fri, hm(17, 0), hm(20, 0))]);
+    input.windows = Some(vec![make_window_input(
+        Weekday::Fri,
+        hour(EARLY_START_HOUR),
+        hour(FIRST_SLOT_END_HOUR),
+    )]);
 
     let result = update_schedule(&store, &id, input, test_now());
     assert!(
@@ -305,7 +389,7 @@ fn update_default_schedule_windows_allowed() {
         "updating default schedule windows is allowed"
     );
     let updated = result.unwrap();
-    assert_eq!(updated.windows.len(), 1);
+    assert_eq!(updated.windows.len(), SINGLE_WINDOW);
     assert_eq!(updated.windows[0].day_of_week, Weekday::Fri);
 }
 
@@ -317,8 +401,16 @@ fn update_schedule_window_validation_on_update() {
 
     let mut input = empty_update_input();
     input.windows = Some(vec![
-        make_window_input(Weekday::Mon, hm(18, 0), hm(20, 0)),
-        make_window_input(Weekday::Mon, hm(19, 0), hm(21, 0)), // overlap
+        make_window_input(
+            Weekday::Mon,
+            hour(FIRST_SLOT_START_HOUR),
+            hour(FIRST_SLOT_END_HOUR),
+        ),
+        make_window_input(
+            Weekday::Mon,
+            hour(SECOND_SLOT_START_HOUR),
+            hour(SECOND_SLOT_END_HOUR),
+        ),
     ]);
 
     let result = update_schedule(&store, "sched-val", input, test_now());
@@ -493,44 +585,48 @@ fn delete_schedule_reassigned_entities_have_updated_timestamp(is_template: bool)
         let custom = make_custom_schedule("sched-ts2");
         seed_schedule(&store, &custom);
 
-        let tmpl = RecurringTemplate::test_default()
-            .with_id("tmpl-ts")
-            .with_schedule("sched-ts2");
-        let original_updated = tmpl.updated_at;
+        let tmpl = RecurringTemplate {
+            updated_at: seeded_before_now(),
+            ..RecurringTemplate::test_default()
+        }
+        .with_id("tmpl-ts")
+        .with_schedule("sched-ts2");
         seed_template(&store, &tmpl);
 
         delete_schedule(&store, "sched-ts2", test_now()).unwrap();
 
         let reassigned = store.get_template("tmpl-ts").unwrap().unwrap();
-        assert!(
-            reassigned.updated_at >= original_updated,
+        assert_eq!(
+            reassigned.updated_at,
+            test_now(),
             "reassigned template should have updated timestamp"
         );
     } else {
         let custom = make_custom_schedule("sched-ts");
         seed_schedule(&store, &custom);
 
-        let task = Task::test_default()
-            .with_id("task-ts")
-            .with_schedule("sched-ts");
-        let original_updated = task.updated_at;
+        let task = Task {
+            updated_at: seeded_before_now(),
+            ..Task::test_default()
+        }
+        .with_id("task-ts")
+        .with_schedule("sched-ts");
         seed_task(&store, &task);
 
         delete_schedule(&store, "sched-ts", test_now()).unwrap();
 
         let reassigned = store.get_task("task-ts").unwrap().unwrap();
-        assert!(
-            reassigned.updated_at >= original_updated,
+        assert_eq!(
+            reassigned.updated_at,
+            test_now(),
             "reassigned task should have updated timestamp"
         );
     }
 }
 
-// (min_chunk, duration, no_split, is_template, shrink_end)
-// make_custom_schedule has Tue 19:00–21:00 = 120-min window.
-#[test_case(90, 180, false, false, hm(20, 20) ; "splittable task min_chunk fails after shrink to 80 min")]
-#[test_case(30, 60,  true,  false, hm(19, 50) ; "no-split task duration fails after shrink to 50 min")]
-#[test_case(0,  90,  false, true,  hm(20, 20) ; "active template duration fails after shrink to 80 min")]
+#[test_case(SPLITTABLE_MIN_CHUNK_MIN, SPLITTABLE_DURATION_MIN, false, false, custom_window_end(SHRUNK_80_MIN) ; "splittable task min_chunk fails after shrink to 80 min")]
+#[test_case(NO_SPLIT_MIN_CHUNK_MIN, NO_SPLIT_DURATION_MIN, true, false, custom_window_end(SHRUNK_50_MIN) ; "no-split task duration fails after shrink to 50 min")]
+#[test_case(NO_MIN_CHUNK_PLACEHOLDER, OVERSIZED_DURATION_MIN, false, true, custom_window_end(SHRUNK_80_MIN) ; "active template duration fails after shrink to 80 min")]
 fn update_schedule_shrink_rejects_oversized_entity(
     min_chunk: i64,
     duration: i64,
@@ -548,7 +644,7 @@ fn update_schedule_shrink_rejects_oversized_entity(
             is_active: true,
             ..RecurringTemplate::test_default()
         };
-        store.create_template(&tmpl).expect("seed template");
+        seed_template(&store, &tmpl);
     } else {
         let task = Task {
             id: "entity-sh-param".to_owned(),
@@ -558,7 +654,7 @@ fn update_schedule_shrink_rejects_oversized_entity(
             schedule_id: "sched-shrink-param".to_owned(),
             ..Task::test_default()
         };
-        store.create_task(&task).expect("seed task");
+        seed_task(&store, &task);
     }
     let result = update_schedule(
         &store,
@@ -577,18 +673,18 @@ fn update_schedule_shrink_succeeds_when_only_terminal_task_is_oversized() {
     let task = Task {
         id: "task-done".to_owned(),
         status: TaskStatus::Completed,
-        duration_minutes: 180,
-        min_chunk_minutes: 90,
+        duration_minutes: SPLITTABLE_DURATION_MIN,
+        min_chunk_minutes: SPLITTABLE_MIN_CHUNK_MIN,
         no_split: false,
         schedule_id: "sched-terminal".to_owned(),
         ..Task::test_default()
     };
-    store.create_task(&task).expect("seed completed task");
+    seed_task(&store, &task);
 
     let result = update_schedule(
         &store,
         "sched-terminal",
-        single_tue_window(hm(20, 20)),
+        single_tue_window(custom_window_end(SHRUNK_80_MIN)),
         test_now(),
     );
     assert!(
@@ -604,19 +700,17 @@ fn update_schedule_shrink_succeeds_when_only_inactive_template_is_oversized() {
 
     let tmpl = RecurringTemplate {
         id: "tmpl-inactive".to_owned(),
-        duration_minutes: 90,
+        duration_minutes: OVERSIZED_DURATION_MIN,
         schedule_id: "sched-inactive-tmpl".to_owned(),
         is_active: false,
         ..RecurringTemplate::test_default()
     };
-    store
-        .create_template(&tmpl)
-        .expect("seed inactive template");
+    seed_template(&store, &tmpl);
 
     let result = update_schedule(
         &store,
         "sched-inactive-tmpl",
-        single_tue_window(hm(20, 20)),
+        single_tue_window(custom_window_end(SHRUNK_80_MIN)),
         test_now(),
     );
     assert!(
@@ -633,13 +727,13 @@ fn update_schedule_rename_only_skips_capacity_check() {
 
     let task = Task {
         id: "task-rename".to_owned(),
-        duration_minutes: 300,
-        min_chunk_minutes: 200,
+        duration_minutes: RENAME_DURATION_MIN,
+        min_chunk_minutes: RENAME_MIN_CHUNK_MIN,
         no_split: false,
         schedule_id: "sched-rename".to_owned(),
         ..Task::test_default()
     };
-    store.create_task(&task).expect("seed task");
+    seed_task(&store, &task);
 
     let mut input = empty_update_input();
     input.name = Some("Renamed Evening".to_owned());
@@ -657,24 +751,49 @@ fn update_schedule_window_growth_always_succeeds() {
 
     let task = Task {
         id: "task-grow".to_owned(),
-        duration_minutes: 60,
+        duration_minutes: NO_SPLIT_DURATION_MIN,
         no_split: true,
         schedule_id: "sched-grow".to_owned(),
         ..Task::test_default()
     };
-    store.create_task(&task).expect("seed task");
+    seed_task(&store, &task);
 
     let result = update_schedule(
         &store,
         "sched-grow",
-        single_tue_window(hm(22, 0)),
+        single_tue_window(custom_window_end(GROWN_WINDOW_MIN)),
         test_now(),
     );
     assert!(
         result.is_ok(),
         "window growth must always succeed: {result:?}"
     );
-    assert_eq!(result.unwrap().windows[0].end_time, hm(22, 0));
+    assert_eq!(
+        result.unwrap().windows[0].end_time,
+        custom_window_end(GROWN_WINDOW_MIN)
+    );
+}
+
+/// Sends a Tuesday window of schedule `id` that ends `window_minutes` after
+/// `custom_window_start()` to `update_schedule`, and gives the validation message that the update
+/// fails with. Panics when the update does not fail with `AppError::Validation`, or when the
+/// message does not name the schedule.
+fn shrink_error_message(store: &SqliteStore, id: &str, window_minutes: i64) -> String {
+    let result = update_schedule(
+        store,
+        id,
+        single_tue_window(custom_window_end(window_minutes)),
+        test_now(),
+    );
+    let msg = match result {
+        Err(AppError::Validation(m)) => m,
+        other => panic!("expected Validation error, got: {other:?}"),
+    };
+    assert!(
+        msg.contains(&custom_name(id)),
+        "schedule name missing: {msg}"
+    );
+    msg
 }
 
 #[test]
@@ -685,28 +804,15 @@ fn update_schedule_shrink_error_names_offending_task() {
     let task = Task {
         id: "task-msg".to_owned(),
         title: "Read a book".to_owned(),
-        duration_minutes: 60,
-        min_chunk_minutes: 30,
+        duration_minutes: NO_SPLIT_DURATION_MIN,
+        min_chunk_minutes: NO_SPLIT_MIN_CHUNK_MIN,
         no_split: true,
         schedule_id: "sched-msg".to_owned(),
         ..Task::test_default()
     };
-    store.create_task(&task).expect("seed task");
+    seed_task(&store, &task);
 
-    let result = update_schedule(
-        &store,
-        "sched-msg",
-        single_tue_window(hm(19, 50)),
-        test_now(),
-    );
-    let msg = match result {
-        Err(AppError::Validation(m)) => m,
-        other => panic!("expected Validation error, got: {other:?}"),
-    };
-    assert!(
-        msg.contains("Custom-sched-msg"),
-        "schedule name missing: {msg}"
-    );
+    let msg = shrink_error_message(&store, "sched-msg", SHRUNK_50_MIN);
     assert!(msg.contains("Read a book"), "task title missing: {msg}");
 }
 
@@ -718,27 +824,14 @@ fn update_schedule_shrink_error_names_offending_template() {
     let tmpl = RecurringTemplate {
         id: "tmpl-msg".to_owned(),
         title: "Weekly fitness".to_owned(),
-        duration_minutes: 90,
+        duration_minutes: OVERSIZED_DURATION_MIN,
         schedule_id: "sched-tmpl-msg".to_owned(),
         is_active: true,
         ..RecurringTemplate::test_default()
     };
-    store.create_template(&tmpl).expect("seed template");
+    seed_template(&store, &tmpl);
 
-    let result = update_schedule(
-        &store,
-        "sched-tmpl-msg",
-        single_tue_window(hm(20, 20)),
-        test_now(),
-    );
-    let msg = match result {
-        Err(AppError::Validation(m)) => m,
-        other => panic!("expected Validation error, got: {other:?}"),
-    };
-    assert!(
-        msg.contains("Custom-sched-tmpl-msg"),
-        "schedule name missing: {msg}"
-    );
+    let msg = shrink_error_message(&store, "sched-tmpl-msg", SHRUNK_80_MIN);
     assert!(
         msg.contains("Weekly fitness"),
         "template title missing: {msg}"
@@ -752,18 +845,18 @@ fn update_schedule_shrink_auto_no_split_task_uses_duration_as_required_window() 
 
     let task = Task {
         id: "task-auto-ns".to_owned(),
-        duration_minutes: 20,
-        min_chunk_minutes: 30,
+        duration_minutes: AUTO_NO_SPLIT_DURATION_MIN,
+        min_chunk_minutes: AUTO_NO_SPLIT_MIN_CHUNK_MIN,
         no_split: false,
         schedule_id: "sched-auto-ns".to_owned(),
         ..Task::test_default()
     };
-    store.create_task(&task).expect("seed task");
+    seed_task(&store, &task);
 
     let result = update_schedule(
         &store,
         "sched-auto-ns",
-        single_tue_window(hm(19, 15)),
+        single_tue_window(custom_window_end(SHRUNK_15_MIN)),
         test_now(),
     );
     assert_validation(&result);
@@ -773,21 +866,21 @@ fn update_schedule_shrink_auto_no_split_task_uses_duration_as_required_window() 
 fn update_schedule_window_check_ignores_templates_from_other_schedules() {
     let store = test_store();
     seed_schedule(&store, &make_custom_schedule("sched-filter"));
-    seed_schedule(&store, &make_custom_schedule("other-sched"));
+    seed_schedule(&store, &make_custom_schedule(OTHER_SCHEDULE_ID));
 
     let other_tmpl = RecurringTemplate {
         id: "tmpl-other-sched".to_owned(),
-        duration_minutes: 180,
-        schedule_id: "other-sched".to_owned(),
+        duration_minutes: SPLITTABLE_DURATION_MIN,
+        schedule_id: OTHER_SCHEDULE_ID.to_owned(),
         is_active: true,
         ..RecurringTemplate::test_default()
     };
-    store.create_template(&other_tmpl).expect("seed template");
+    seed_template(&store, &other_tmpl);
 
     let result = update_schedule(
         &store,
         "sched-filter",
-        single_tue_window(hm(20, 20)),
+        single_tue_window(custom_window_end(SHRUNK_80_MIN)),
         test_now(),
     );
     assert!(

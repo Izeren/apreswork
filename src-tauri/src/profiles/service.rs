@@ -46,9 +46,16 @@ fn check_name_not_duplicate(
     Ok(())
 }
 
-/// Find `id`'s index in `registry.profiles`, or [`AppError::NotFound`].
-/// Shared by [`rename_profile`] and [`delete_profile`], which both need the
-/// index (not just the entry) to mutate/remove in place.
+/// A time-ordered id stamped from the caller's `now`, never the wall clock.
+/// A `now` before the Unix epoch uses 0 seconds.
+pub(crate) fn profile_id_at(now: DateTime<Utc>) -> uuid::Uuid {
+    let seconds = u64::try_from(now.timestamp()).unwrap_or_default();
+    let stamp = uuid::Timestamp::from_unix(uuid::NoContext, seconds, now.timestamp_subsec_nanos());
+    uuid::Uuid::new_v7(stamp)
+}
+
+/// Returns the index, not the entry, because callers mutate or remove in place.
+/// Gives `AppError::NotFound` with entity `Profile` when no profile has `id`.
 fn find_profile_index(registry: &ProfilesRegistry, id: &str) -> Result<usize, AppError> {
     registry
         .profiles
@@ -77,7 +84,7 @@ pub fn create_profile(
     let name = validate_profile_name(name)?;
     check_name_not_duplicate(registry, name, None)?;
     let entry = ProfileEntry {
-        id: uuid::Uuid::now_v7().to_string(),
+        id: profile_id_at(now).to_string(),
         name: name.to_owned(),
         created_at: now,
     };
@@ -150,12 +157,7 @@ pub fn mark_last_used(
     data_dir: &Path,
     id: &str,
 ) -> Result<(), AppError> {
-    if registry.find(id).is_none() {
-        return Err(AppError::NotFound {
-            entity: "Profile".to_owned(),
-            id: id.to_owned(),
-        });
-    }
+    find_profile_index(registry, id)?;
     registry.last_used = Some(id.to_owned());
     registry::save(data_dir, registry)
 }
@@ -182,7 +184,7 @@ mod tests {
         (
             tempdir().expect("tempdir"),
             ProfilesRegistry {
-                version: 1,
+                version: registry::REGISTRY_VERSION,
                 last_used: None,
                 profiles: vec![],
             },

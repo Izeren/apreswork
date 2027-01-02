@@ -9,7 +9,7 @@ use test_case::test_case;
 use super::test_util::{count_rows, make_trigger};
 use super::{
     disconnect_provider, get_pull_calendars, parse_pull_calendar_ids, pull_and_reschedule,
-    pull_external_events, set_pull_calendars,
+    pull_external_events, set_pull_calendars, KEY_PULL_CALENDAR_IDS, PULL_WINDOW_BACK_DAYS,
 };
 use crate::calendar::google::{GoogleCalendarSync, GoogleCredentials, GoogleEndpoints};
 use crate::calendar::google_token::{KeyringStore, PersistedCredential};
@@ -19,15 +19,38 @@ use crate::domain::models::{Chunk, ChunkSyncState, ExternalEventRecord, GoogleAu
 use crate::error::AppError;
 use crate::scheduler::engine::DefaultScheduler;
 use crate::test_support::calendar::{make_event, MockCalendarSync};
+use crate::test_support::TestClock;
 use crate::test_support::{
     default_config, seed_chunk, seed_task, test_now, test_store, test_store_with_config,
 };
 use crate::traits::calendar_sync::ExternalEvent;
-use crate::traits::scheduling::ScheduleResult;
 use crate::traits::storage::{
     ChunkSyncStateStore, ConfigStore, ExternalEventStore, GoogleAuthStore,
 };
 
+/// One day wider than the pull lookback. The query bounds cover the rows that a pull writes;
+/// older mirrored rows fall outside them.
+const PULL_LOOKBACK_PAD_DAYS: i64 = PULL_WINDOW_BACK_DAYS + 1;
+const TEST_HORIZON_DAYS: i64 = 30;
+const HISTORICAL_OFFSET_DAYS: i64 = 60;
+const HISTORICAL_EVENT_DAYS_BACK: i64 = 55;
+const HISTORICAL_WINDOW_END_DAYS: i64 = 50;
+const TEST_EVENT_LEN_HOURS: i64 = 1;
+const TEST_WINDOW_AFTER_HOURS: i64 = 2;
+const SECOND_PULL_OFFSET_SECS: i64 = 1;
+const TEST_CLIENT_TIMEOUT_SECS: u64 = 5;
+const TEST_TOKEN_TTL_HOURS: i64 = 1;
+const TEST_WINDOW_PAD_HOURS: i64 = 1;
+const EXPECTED_CALENDAR_CALLS: usize = 2;
+const EXPECTED_SEEDED_CALENDAR_ROWS: i64 = 2;
+const EXPECTED_MIRRORED_ROWS: i64 = 3;
+const EXPECTED_SINGLE_ROW: i64 = 1;
+const UNREACHABLE_BASE_URL: &str = "http://127.0.0.1:1";
+const EXPECTED_HISTORICAL_ROWS: usize = 1;
+
+/// Builds an in-memory store with a connected calendar `cal-id`, one mirrored
+/// event `gcal-ev-1`, and one chunk `c-sync` with its sync state.
+/// Panics when a seed write fails.
 fn make_store_with_sync_data() -> SqliteStore {
     let store = SqliteStore::new_in_memory();
 
@@ -46,8 +69,8 @@ fn make_store_with_sync_data() -> SqliteStore {
         true,
         test_now(),
     );
-    let window_start = test_now() - Duration::hours(1);
-    let window_end = test_now() + Duration::hours(2);
+    let window_start = test_now() - Duration::hours(TEST_WINDOW_PAD_HOURS);
+    let window_end = test_now() + Duration::hours(TEST_WINDOW_AFTER_HOURS);
     store
         .replace_external_events_in_window("cal-id", window_start, window_end, &[event])
         .expect("seed external_events");
@@ -91,7 +114,7 @@ fn ext_event_record(
         title: title.to_owned(),
         description: None,
         start_time,
-        end_time: start_time + Duration::hours(1),
+        end_time: start_time + Duration::hours(TEST_EVENT_LEN_HOURS),
         busy,
         declined: false,
         all_day: false,
@@ -103,7 +126,7 @@ fn ext_event_record(
 /// array text. Panics when the config write fails.
 fn select_pull_calendars(store: &SqliteStore, ids: &str) {
     store
-        .set_config_value("pull_calendar_ids", ids)
+        .set_config_value(KEY_PULL_CALENDAR_IDS, ids)
         .expect("set cal ids");
 }
 
@@ -127,16 +150,46 @@ fn single_cal_events(
     HashMap::from([(calendar_id.to_owned(), events)])
 }
 
-/// Fresh default-config store and a standard 7-day-back / 30-day-forward pull window.
+/// Query bounds: the start is `PULL_LOOKBACK_PAD_DAYS` days before `now`, and the end is
+/// `TEST_HORIZON_DAYS` days after `now`.
+fn lookback_to_horizon(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+    (
+        now - Duration::days(PULL_LOOKBACK_PAD_DAYS),
+        now + Duration::days(TEST_HORIZON_DAYS),
+    )
+}
+
+/// Gives a default-config test store, the test `now`, and the query bounds `start` and `end`
+/// from `lookback_to_horizon`, in that order.
 fn deselection_test_store() -> (SqliteStore, DateTime<Utc>, DateTime<Utc>, DateTime<Utc>) {
     let store = test_store_with_config(default_config());
     let now = test_now();
-    (
-        store,
-        now,
-        now - Duration::days(8),
-        now + Duration::days(30),
-    )
+    let (start, end) = lookback_to_horizon(now);
+    (store, now, start, end)
+}
+
+/// Stores one `cal-b` event that starts at `now` in the window `[window_start, window_end]`,
+/// replacing the `cal-b` rows in that window. Panics when the write fails.
+fn seed_cal_b_event(
+    store: &SqliteStore,
+    now: DateTime<Utc>,
+    window_start: DateTime<Utc>,
+    window_end: DateTime<Utc>,
+) {
+    let event = ext_event_record("row-b", "cal-b", "ev-b1", "Event B", true, now);
+    store
+        .replace_external_events_in_window("cal-b", window_start, window_end, &[event])
+        .expect("seed cal-b");
+}
+
+/// Selects the pull calendars `ids`, then pulls once from an available calendar that has no
+/// events. Gives that calendar, so the caller can pull again or read its calls. Panics when the
+/// config write or the pull fails.
+fn pull_with_selection(store: &SqliteStore, ids: &str, now: DateTime<Utc>) -> MockCalendarSync {
+    select_pull_calendars(store, ids);
+    let sync = MockCalendarSync::new(true, HashMap::new());
+    pull_external_events(store, &sync, now, &TestClock).expect("pull ok");
+    sync
 }
 
 /// Pulls from an available calendar that has no events, and checks that the
@@ -151,7 +204,7 @@ fn assert_empty_pull_preserves_count(
 ) {
     assert_eq!(count_rows(store, "external_events"), expected);
     let sync = MockCalendarSync::new(true, HashMap::new());
-    pull_external_events(store, &sync, now).expect("pull ok");
+    pull_external_events(store, &sync, now, &TestClock).expect("pull ok");
     assert_eq!(count_rows(store, "external_events"), expected, "{msg}");
 }
 
@@ -163,7 +216,7 @@ fn disconnect_provider_clears_all_sync_tables() {
     keyring
         .save(&PersistedCredential {
             refresh_token: Some("rt".to_owned()),
-            expires_at: test_now() + Duration::hours(1),
+            expires_at: test_now() + Duration::hours(TEST_TOKEN_TTL_HOURS),
         })
         .expect("seed keyring credential");
 
@@ -174,11 +227,11 @@ fn disconnect_provider_clears_all_sync_tables() {
         },
         keyring.clone(),
         GoogleEndpoints {
-            auth_url: "http://127.0.0.1:1/auth".to_owned(),
-            token_url: "http://127.0.0.1:1/token".to_owned(),
-            api_base_url: "http://127.0.0.1:1/api".to_owned(),
+            auth_url: format!("{UNREACHABLE_BASE_URL}/auth"),
+            token_url: format!("{UNREACHABLE_BASE_URL}/token"),
+            api_base_url: format!("{UNREACHABLE_BASE_URL}/api"),
         },
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(TEST_CLIENT_TIMEOUT_SECS),
     );
 
     let store = make_store_with_sync_data();
@@ -220,8 +273,18 @@ fn disconnect_provider_error_propagates_db_rows_remain() {
     // DB rows must be untouched: provider error aborts before the with_tx.
     assert_eq!(
         count_rows(&store, "google_auth"),
-        1,
+        EXPECTED_SINGLE_ROW,
         "google_auth must be untouched on provider error"
+    );
+    assert_eq!(
+        count_rows(&store, "chunk_sync_state"),
+        EXPECTED_SINGLE_ROW,
+        "chunk_sync_state must be untouched on provider error"
+    );
+    assert_eq!(
+        count_rows(&store, "external_events"),
+        EXPECTED_SINGLE_ROW,
+        "external_events must be untouched on provider error"
     );
 }
 
@@ -235,8 +298,9 @@ fn disconnect_provider_noop_clears_db_tables() {
     assert_eq!(count_rows(&store, "external_events"), 0);
 }
 
-/// Asserts that `got` equals `want`. Two `AppError::Validation` results match
-/// each other whatever their messages are. Panics on any other mismatch.
+/// Asserts that two `Ok` results hold equal values. Two `AppError::Validation` results match
+/// each other whatever their messages are. Any other pair of results panics, also when both are
+/// equal errors of another variant.
 fn assert_ids_result(got: Result<Vec<String>, AppError>, want: Result<Vec<String>, AppError>) {
     match (got, want) {
         (Ok(got), Ok(want)) => assert_eq!(got, want),
@@ -279,7 +343,9 @@ fn parse_pull_calendar_ids_parametrized(
 fn get_pull_calendars_parametrized(raw: Option<&str>, expected: Result<Vec<String>, AppError>) {
     let store = test_store_with_config(default_config());
     if let Some(v) = raw {
-        store.set_config_value("pull_calendar_ids", v).expect("set");
+        store
+            .set_config_value(KEY_PULL_CALENDAR_IDS, v)
+            .expect("set");
     }
     let result = get_pull_calendars(&store);
     assert_ids_result(result, expected);
@@ -292,7 +358,7 @@ fn set_pull_calendars_writes_raw_json(ids: &[&str], expected_raw: &str) {
     let owned: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
     set_pull_calendars(&store, &owned).expect("set ok");
     let raw = store
-        .get_config_value("pull_calendar_ids")
+        .get_config_value(KEY_PULL_CALENDAR_IDS)
         .expect("get raw")
         .expect("value must exist");
     assert_eq!(raw, expected_raw);
@@ -332,7 +398,7 @@ fn set_pull_calendars_blank_id_returns_validation_error_and_does_not_write() {
     let store = test_store_with_config(default_config());
     // migration_001.rs seeds pull_calendar_ids to "".
     let before = store
-        .get_config_value("pull_calendar_ids")
+        .get_config_value(KEY_PULL_CALENDAR_IDS)
         .expect("get before");
 
     let ids = vec!["cal-a".to_owned(), "   ".to_owned()];
@@ -343,7 +409,7 @@ fn set_pull_calendars_blank_id_returns_validation_error_and_does_not_write() {
     );
 
     let after = store
-        .get_config_value("pull_calendar_ids")
+        .get_config_value(KEY_PULL_CALENDAR_IDS)
         .expect("get after");
     assert_eq!(
         after, before,
@@ -358,7 +424,7 @@ fn pull_noop_when_unavailable() {
     let sync = MockCalendarSync::new(false, HashMap::new());
     let now = test_now();
 
-    pull_external_events(&store, &sync, now).expect("pull ok");
+    pull_external_events(&store, &sync, now, &TestClock).expect("pull ok");
 
     assert!(
         sync.recorded_calls().is_empty(),
@@ -374,7 +440,7 @@ fn pull_noop_when_no_calendars_selected() {
     let sync = MockCalendarSync::new(true, HashMap::new());
     let now = test_now();
 
-    pull_external_events(&store, &sync, now).expect("pull ok");
+    pull_external_events(&store, &sync, now, &TestClock).expect("pull ok");
 
     assert_eq!(sync.recorded_calls(), []);
 }
@@ -399,20 +465,23 @@ fn pull_mirrors_selected_calendars() {
 
     let sync = MockCalendarSync::new(true, events);
 
-    pull_external_events(&store, &sync, now).expect("pull ok");
+    pull_external_events(&store, &sync, now, &TestClock).expect("pull ok");
 
     assert_eq!(
         count_rows(&store, "external_events"),
-        3,
+        EXPECTED_MIRRORED_ROWS,
         "mirror must hold all provider events"
     );
 
-    // All rows must have updated_at == now (injected timestamp).
-    let cfg = store.get_config().expect("config");
-    let horizon_end = now + Duration::days(cfg.planning_horizon_days);
+    let (start, end) = lookback_to_horizon(now);
     let mirrored = store
-        .get_external_events_in_range(now - Duration::days(8), horizon_end)
+        .get_external_events_in_range(start, end)
         .expect("get events");
+    assert_eq!(
+        i64::try_from(mirrored.len()),
+        Ok(EXPECTED_MIRRORED_ROWS),
+        "the range query must return every mirrored row"
+    );
     for row in &mirrored {
         assert_eq!(
             row.updated_at, now,
@@ -423,25 +492,29 @@ fn pull_mirrors_selected_calendars() {
 }
 
 #[test]
-fn pull_window_is_seven_days_back_to_horizon() {
+fn pull_window_spans_back_days_to_horizon() {
     let store = store_with_pull_calendars(r#"["cal-a","cal-b"]"#);
 
     let now = test_now();
     let sync = MockCalendarSync::new(true, HashMap::new());
 
-    pull_external_events(&store, &sync, now).expect("pull ok");
+    pull_external_events(&store, &sync, now, &TestClock).expect("pull ok");
 
     let calls = sync.recorded_calls();
-    assert_eq!(calls.len(), 2, "one call per calendar");
+    assert_eq!(
+        calls.len(),
+        EXPECTED_CALENDAR_CALLS,
+        "one call per calendar"
+    );
 
     let config = store.get_config().expect("config");
-    let expected_start = now - Duration::days(7);
+    let expected_start = now - Duration::days(PULL_WINDOW_BACK_DAYS);
     let expected_end = now + Duration::days(config.planning_horizon_days);
 
     for (cal, start, end) in &calls {
         assert_eq!(
             *start, expected_start,
-            "window start for {cal} must be now - 7 days"
+            "window start for {cal} must be now - PULL_WINDOW_BACK_DAYS"
         );
         assert_eq!(
             *end, expected_end,
@@ -462,28 +535,29 @@ fn pull_second_run_applies_remote_changes() {
         now,
     );
     let sync_v1 = MockCalendarSync::new(true, events_v1);
-    pull_external_events(&store, &sync_v1, now).expect("first pull ok");
+    pull_external_events(&store, &sync_v1, now, &TestClock).expect("first pull ok");
 
+    let (start, end) = lookback_to_horizon(now);
     let after_first = store
-        .get_external_events_in_range(now - Duration::days(8), now + Duration::days(30))
+        .get_external_events_in_range(start, end)
         .expect("get after first");
     let row_a = after_first
         .iter()
         .find(|e| e.event_id == "ev-A")
         .expect("ev-A exists after first pull");
-    let row_a_id = row_a.id.clone();
+    let row_a_id = row_a.id.as_str();
 
-    let now2 = now + Duration::seconds(1);
+    let now2 = now + Duration::seconds(SECOND_PULL_OFFSET_SECS);
     let events_v2 = single_cal_events(
         "cal-a",
         &[("ev-A", "Updated A", true), ("ev-C", "New C", false)],
         now2,
     );
     let sync_v2 = MockCalendarSync::new(true, events_v2);
-    pull_external_events(&store, &sync_v2, now2).expect("second pull ok");
+    pull_external_events(&store, &sync_v2, now2, &TestClock).expect("second pull ok");
 
     let after_second = store
-        .get_external_events_in_range(now - Duration::days(8), now2 + Duration::days(30))
+        .get_external_events_in_range(start, end)
         .expect("get after second");
 
     let event_ids: Vec<&str> = after_second.iter().map(|e| e.event_id.as_str()).collect();
@@ -515,7 +589,7 @@ fn pull_error_on_second_calendar_keeps_first() {
     let sync = MockCalendarSync::new(true, events)
         .with_calendar_error("cal-b", AppError::CalendarSync("network error".into()));
 
-    let err = pull_external_events(&store, &sync, now).unwrap_err();
+    let err = pull_external_events(&store, &sync, now, &TestClock).unwrap_err();
     assert!(
         matches!(err, AppError::CalendarSync(_)),
         "expected CalendarSync error, got: {err:?}"
@@ -524,12 +598,11 @@ fn pull_error_on_second_calendar_keeps_first() {
     // cal-a was processed first → its row must be mirrored.
     assert_eq!(
         count_rows(&store, "external_events"),
-        1,
+        EXPECTED_SINGLE_ROW,
         "cal-a events must be mirrored even when cal-b fails"
     );
-    let rows = store
-        .get_external_events_in_range(now - Duration::days(8), now + Duration::days(30))
-        .expect("get");
+    let (start, end) = lookback_to_horizon(now);
+    let rows = store.get_external_events_in_range(start, end).expect("get");
     assert_eq!(rows[0].calendar_id, "cal-a");
 }
 
@@ -538,34 +611,22 @@ fn deselected_calendar_rows_cleared_on_pull() {
     let (store, now, window_start, window_end) = deselection_test_store();
 
     let ev_a = ext_event_record("row-a", "cal-a", "ev-a1", "Event A", true, now);
-    let ev_b = ext_event_record("row-b", "cal-b", "ev-b1", "Event B", true, now);
     store
         .replace_external_events_in_window("cal-a", window_start, window_end, &[ev_a])
         .expect("seed cal-a");
-    store
-        .replace_external_events_in_window("cal-b", window_start, window_end, &[ev_b])
-        .expect("seed cal-b");
-    assert_eq!(count_rows(&store, "external_events"), 2);
+    seed_cal_b_event(&store, now, window_start, window_end);
+    assert_eq!(
+        count_rows(&store, "external_events"),
+        EXPECTED_SEEDED_CALENDAR_ROWS
+    );
 
-    select_pull_calendars(&store, r#"["cal-a"]"#);
+    pull_with_selection(&store, r#"["cal-a"]"#, now);
 
-    let sync = MockCalendarSync::new(true, HashMap::new());
-    pull_external_events(&store, &sync, now).expect("pull ok");
-
-    // cal-b rows must be gone; cal-a rows survive (empty batch → window cleared
-    // but historical rows outside the window are retained; here the row is
-    // inside the window so it gets deleted by the empty batch — that is correct
-    // pull behaviour: the remote returned zero events for cal-a this window).
-    // What the test asserts is that cal-b's row was cleaned up by the
-    // deselected-calendar sweep, not by the per-calendar window replace.
-    let all_ids: Vec<String> = {
-        let events = store
-            .get_external_events_in_range(window_start, window_end)
-            .expect("get");
-        events.iter().map(|e| e.calendar_id.clone()).collect()
-    };
+    let events = store
+        .get_external_events_in_range(window_start, window_end)
+        .expect("get");
     assert!(
-        !all_ids.contains(&"cal-b".to_owned()),
+        !events.iter().any(|e| e.calendar_id == "cal-b"),
         "cal-b rows must be removed for deselected calendar"
     );
 }
@@ -573,17 +634,31 @@ fn deselected_calendar_rows_cleared_on_pull() {
 #[test]
 fn deselected_calendar_rows_cleared_idempotent() {
     let (store, now, window_start, window_end) = deselection_test_store();
-    let ev_b = ext_event_record("row-b", "cal-b", "ev-b1", "Event B", true, now);
-    store
-        .replace_external_events_in_window("cal-b", window_start, window_end, &[ev_b])
-        .expect("seed cal-b");
+    seed_cal_b_event(&store, now, window_start, window_end);
 
-    select_pull_calendars(&store, r#"["cal-a"]"#);
+    let sync = pull_with_selection(&store, r#"["cal-a"]"#, now);
+    let rows_after_first = count_rows(&store, "external_events");
+    pull_external_events(&store, &sync, now, &TestClock).expect("second pull ok (idempotent)");
 
-    let sync = MockCalendarSync::new(true, HashMap::new());
-    pull_external_events(&store, &sync, now).expect("first pull ok");
-    // Second pull: cal-b is already gone — must not error.
-    pull_external_events(&store, &sync, now).expect("second pull ok (idempotent)");
+    let events = store
+        .get_external_events_in_range(window_start, window_end)
+        .expect("get");
+    assert!(
+        !events.iter().any(|e| e.calendar_id == "cal-b"),
+        "cal-b rows must stay removed"
+    );
+    assert_eq!(count_rows(&store, "external_events"), rows_after_first);
+}
+
+#[test]
+fn empty_selection_clears_all_mirror_rows_on_pull() {
+    let (store, now, window_start, window_end) = deselection_test_store();
+    seed_cal_b_event(&store, now, window_start, window_end);
+
+    let sync = pull_with_selection(&store, "[]", now);
+
+    assert_eq!(count_rows(&store, "external_events"), 0);
+    assert_eq!(sync.recorded_calls(), []);
 }
 
 #[test]
@@ -591,17 +666,16 @@ fn selected_calendar_rows_not_touched_on_pull() {
     let store = test_store_with_config(default_config());
 
     let now = test_now();
-    let window_start = now - Duration::days(60);
-    let window_end = now - Duration::days(50);
-    // Seed a historical event far outside the pull window so
-    // replace_external_events_in_window won't delete it.
+    let window_start = now - Duration::days(HISTORICAL_OFFSET_DAYS);
+    let window_end = now - Duration::days(HISTORICAL_WINDOW_END_DAYS);
+    // Seed a historical event outside the pull window, so the pull below does not remove it.
     let ev_a = ext_event_record(
         "hist-a",
         "cal-a",
         "hist-ev",
         "Historical",
         false,
-        now - Duration::days(55),
+        now - Duration::days(HISTORICAL_EVENT_DAYS_BACK),
     );
     store
         .replace_external_events_in_window("cal-a", window_start, window_end, &[ev_a])
@@ -612,13 +686,13 @@ fn selected_calendar_rows_not_touched_on_pull() {
     assert_empty_pull_preserves_count(
         &store,
         now,
-        1,
+        EXPECTED_SINGLE_ROW,
         "selected calendar historical row must not be removed by cleanup",
     );
 }
 
 #[test]
-fn pull_and_reschedule_runs_pull_and_reschedule() {
+fn pull_and_reschedule_mirrors_events() {
     let store = std::sync::Arc::new(test_store());
     select_pull_calendars(&store, r#"["cal-a"]"#);
 
@@ -628,17 +702,16 @@ fn pull_and_reschedule_runs_pull_and_reschedule() {
     let scheduler = DefaultScheduler;
     let trigger = make_trigger(&store);
 
-    let result = pull_and_reschedule(store.as_ref(), &sync, &scheduler, &trigger, now);
+    let result = pull_and_reschedule(store.as_ref(), &sync, &scheduler, &trigger, now, &TestClock);
 
     assert!(
         result.is_ok(),
         "pull_and_reschedule must succeed: {result:?}"
     );
-    let _: ScheduleResult = result.expect("ok");
 
     assert_eq!(
         count_rows(&store, "external_events"),
-        1,
+        EXPECTED_SINGLE_ROW,
         "mirror row must exist after pull_and_reschedule"
     );
 }
@@ -654,7 +727,8 @@ fn pull_and_reschedule_pull_error_propagates() {
     let scheduler = DefaultScheduler;
     let trigger = make_trigger(&store);
 
-    let err = pull_and_reschedule(store.as_ref(), &sync, &scheduler, &trigger, now).unwrap_err();
+    let err = pull_and_reschedule(store.as_ref(), &sync, &scheduler, &trigger, now, &TestClock)
+        .unwrap_err();
     assert!(
         matches!(err, AppError::CalendarSync(_)),
         "expected CalendarSync error, got: {err:?}"
@@ -673,9 +747,11 @@ fn pull_events_outside_window_retained() {
 
     let now = test_now();
 
-    // Seed a historical event 60 days in the past (safely outside any pull window).
-    let hist_start = now - Duration::days(60);
-    let hist_end = hist_start + Duration::hours(1);
+    // see selected_calendar_rows_not_touched_on_pull
+    let hist_start = now - Duration::days(HISTORICAL_OFFSET_DAYS);
+    let hist_end = hist_start + Duration::hours(TEST_EVENT_LEN_HOURS);
+    let window_start = hist_start - Duration::hours(TEST_WINDOW_PAD_HOURS);
+    let window_end = hist_end + Duration::hours(TEST_WINDOW_PAD_HOURS);
     let historical = ext_event_record(
         "hist-row",
         "cal-a",
@@ -685,26 +761,18 @@ fn pull_events_outside_window_retained() {
         hist_start,
     );
     store
-        .replace_external_events_in_window(
-            "cal-a",
-            hist_start - Duration::hours(1),
-            hist_end + Duration::hours(1),
-            &[historical],
-        )
+        .replace_external_events_in_window("cal-a", window_start, window_end, &[historical])
         .expect("seed historical event");
 
     assert_empty_pull_preserves_count(
         &store,
         now,
-        1,
+        EXPECTED_SINGLE_ROW,
         "historical event outside pull window must be retained",
     );
     let rows = store
-        .get_external_events_in_range(
-            hist_start - Duration::hours(1),
-            hist_end + Duration::hours(1),
-        )
+        .get_external_events_in_range(window_start, window_end)
         .expect("get historical");
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), EXPECTED_HISTORICAL_ROWS);
     assert_eq!(rows[0].event_id, "hist-ev");
 }

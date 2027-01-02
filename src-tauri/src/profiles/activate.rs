@@ -1,19 +1,12 @@
 // Copyright 2026 Aleksandr Iushmanov (@izeren)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Profile activation: everything that used to happen unconditionally in
-//! `lib.rs::setup()` now runs when a profile is unlocked.
-//!
-//! Activation installs the profile's [`AppState`] into the process-scoped
-//! [`ActiveState`] slot. The REST server and the background timers are
-//! process-scoped (started once in `lib.rs::setup()`) and resolve the slot
-//! per request/tick, which is what lets [`switch_active_profile`] swap
-//! profiles in-process: flush the old profile's backup, empty the slot,
-//! activate the new profile into it.
+//! Activation runs when a profile is unlocked. The REST server and background timers are
+//! process-scoped and resolve the slot per request and per tick, which lets
+//! [`switch_active_profile`] swap profiles in-process.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tauri::Manager as _;
@@ -21,11 +14,14 @@ use tauri::Manager as _;
 use crate::calendar;
 use crate::calendar::google::GoogleCredentials;
 use crate::error::AppError;
+use crate::profiles::adoption::TOKEN_FILE;
 use crate::profiles::registry::{self, ProfileEntry};
 use crate::profiles::ActiveProfile;
 use crate::scheduler::engine::DefaultScheduler;
 use crate::services;
-use crate::services::backup::{RestoreOutcome, RestoreSkipReason, KEY_LAST_BACKUP_ERROR};
+use crate::services::backup::{
+    RestoreOutcome, RestoreSkipReason, BACKUP_ERROR_CLEARED, KEY_LAST_BACKUP_ERROR,
+};
 use crate::state::{ActiveState, AppState};
 use crate::traits::backup::BackupTarget;
 use crate::traits::calendar_sync::CalendarSync;
@@ -39,7 +35,11 @@ fn calendar_providers(
     creds: Option<GoogleCredentials>,
     profile_dir: &Path,
 ) -> (Arc<dyn CalendarSync>, Arc<dyn BackupTarget>) {
-    calendar::providers_from_config(sync_provider, creds, &profile_dir.join("google_auth.json"))
+    calendar::providers_from_config(sync_provider, creds, &profile_dir.join(TOKEN_FILE))
+}
+
+fn db_path_in(profile_dir: &Path) -> PathBuf {
+    profile_dir.join(services::backup::archive::DB_ENTRY_NAME)
 }
 
 /// Creates `profile_dir` when it is absent, and opens or migrates the database in it.
@@ -59,7 +59,7 @@ pub fn build_app_state(
 ) -> Result<AppState, AppError> {
     std::fs::create_dir_all(profile_dir)
         .map_err(|e| AppError::Internal(format!("failed to create profile directory: {e}")))?;
-    let db_path = profile_dir.join("apreswork.db");
+    let db_path = db_path_in(profile_dir);
     let db_path_str = db_path.to_str().ok_or_else(|| {
         AppError::Internal("profile directory path contains invalid UTF-8".into())
     })?;
@@ -70,7 +70,7 @@ pub fn build_app_state(
         store.clone(),
         executor,
     ));
-    let sync_provider = store.get_config_value("sync_provider")?;
+    let sync_provider = store.get_config_value(SYNC_PROVIDER_KEY)?;
     let (calendar_sync, backup) = calendar_providers(sync_provider.as_deref(), creds, profile_dir);
     Ok(AppState {
         store,
@@ -106,9 +106,9 @@ fn pre_open_restore(
             log::warn!("backup: staged import failed (continuing on local data): {e}");
         }
     }
-    let db_path = profile_dir.join(services::backup::archive::DB_ENTRY_NAME);
+    let db_path = db_path_in(profile_dir);
     let sync_provider =
-        services::backup::archive::read_local_config_value(&db_path, "sync_provider");
+        services::backup::archive::read_local_config_value(&db_path, SYNC_PROVIDER_KEY);
     let (_, target) = calendar_providers(sync_provider.as_deref(), creds, profile_dir);
     services::backup::restore_check(profile_dir, target.as_ref(), now)
 }
@@ -120,12 +120,12 @@ fn persist_restore_bookkeeping(store: &dyn Store, profile_name: &str, outcome: &
     match outcome {
         RestoreOutcome::Restored { .. } => {
             log::info!("backup: restored profile '{profile_name}' from backup");
-            if let Err(e) = store.set_config_value(KEY_LAST_BACKUP_ERROR, "") {
+            if let Err(e) = store.set_config_value(KEY_LAST_BACKUP_ERROR, BACKUP_ERROR_CLEARED) {
                 log::warn!("backup: could not clear the backup error after restore: {e}");
             }
         }
         RestoreOutcome::Failed(msg) => {
-            let text = format!("Startup restore failed: {msg}");
+            let text = format!("{STARTUP_RESTORE_FAILED}: {msg}");
             log::warn!("backup: {text}");
             if let Err(e) = store.set_config_value(KEY_LAST_BACKUP_ERROR, &text) {
                 log::warn!("backup: could not record the restore failure: {e}");
@@ -166,11 +166,8 @@ pub fn startup_auto_reschedule(
 const ALREADY_ACTIVE: &str = "A profile is already active — switch profiles instead.";
 
 const RESCHEDULE_INTERVAL_HOURS: i64 = 24;
-const SWITCH_FLUSH_TIMEOUT_SECS: u64 = 5;
-
-/// How long a switch waits for the old profile's final backup export before
-/// proceeding (same bound as the graceful-exit flush in `lib.rs`).
-const SWITCH_FLUSH_TIMEOUT: Duration = Duration::from_secs(SWITCH_FLUSH_TIMEOUT_SECS);
+const SYNC_PROVIDER_KEY: &str = "sync_provider";
+const STARTUP_RESTORE_FAILED: &str = "Startup restore failed";
 
 /// The UI-facing restore notice for an activation outcome: the backup's
 /// `last_mutation` as RFC 3339, `""` when the backup carried none, `None`
@@ -186,7 +183,7 @@ fn restore_notice_of(outcome: &RestoreOutcome) -> Option<String> {
 
 /// The process-scoped [`ActiveState`] slot, managing a fresh one if setup
 /// has not run yet (mock apps in tests).
-fn active_handle<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> ActiveState {
+fn active_slot_or_register<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> ActiveState {
     if let Some(existing) = app.try_state::<ActiveState>() {
         existing.inner().clone()
     } else {
@@ -202,7 +199,7 @@ fn with_activation_guard<R: tauri::Runtime, T>(
     app: &tauri::AppHandle<R>,
     after: impl FnOnce(&ActiveState) -> T,
 ) -> T {
-    let active = active_handle(app);
+    let active = active_slot_or_register(app);
     let _guard = active.activation_guard();
     after(&active)
 }
@@ -304,7 +301,7 @@ pub fn switch_active_profile_direct(
             old.store.clone(),
             old.backup.clone(),
             old.profile_dir.clone(),
-            SWITCH_FLUSH_TIMEOUT,
+            services::backup::FINAL_EXPORT_TIMEOUT,
             now,
         );
         log::info!("profiles: switched away from '{}'", old.profile.name);
@@ -329,7 +326,7 @@ pub fn switch_active_profile<R: tauri::Runtime>(
     now: DateTime<Utc>,
     client_creds: Option<GoogleCredentials>,
 ) -> Result<ActiveProfile, AppError> {
-    let active = active_handle(app);
+    let active = active_slot_or_register(app);
     switch_active_profile_direct(&active, data_dir, entry, now, client_creds)
 }
 
@@ -343,15 +340,22 @@ mod tests {
     use super::{
         activate_profile, build_app_state, persist_restore_bookkeeping, restore_notice_of,
         startup_auto_reschedule, switch_active_profile, switch_active_profile_direct,
+        ALREADY_ACTIVE, RESCHEDULE_INTERVAL_HOURS, STARTUP_RESTORE_FAILED,
     };
     use crate::error::AppError;
     use crate::profiles::registry::test_support::entry;
     use crate::profiles::{registry, ActiveProfile};
     use crate::scheduler::engine::DefaultScheduler;
-    use crate::services::backup::{RestoreOutcome, RestoreSkipReason, KEY_LAST_BACKUP_ERROR};
+    use crate::services::backup::archive::DB_ENTRY_NAME;
+    use crate::services::backup::{
+        RestoreOutcome, RestoreSkipReason, BACKUP_ERROR_CLEARED, KEY_LAST_BACKUP_ERROR,
+    };
     use crate::state::ActiveState;
     use crate::test_support::test_now;
 
+    const RESTORED_AT: &str = "2026-07-12T10:00:00+00:00";
+
+    /// The name of the profile is `Profile {id}`.
     fn test_profile(id: &str) -> ActiveProfile {
         ActiveProfile {
             id: id.to_owned(),
@@ -364,7 +368,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let profile_dir = dir.path().join("profiles").join("p1");
         let state = build_app_state(&profile_dir, test_profile("p1"), None, None).expect("build");
-        assert!(profile_dir.join("apreswork.db").exists());
+        assert!(profile_dir.join(DB_ENTRY_NAME).exists());
         assert_eq!(state.profile.id, "p1");
         assert_eq!(state.profile_dir, profile_dir);
         assert_eq!(state.restore_notice, None);
@@ -373,7 +377,7 @@ mod tests {
     #[test]
     fn build_app_state_carries_the_restore_notice() {
         let dir = tempdir().expect("tempdir");
-        let notice = Some("2026-07-12T10:00:00+00:00".to_owned());
+        let notice = Some(RESTORED_AT.to_owned());
         let state = build_app_state(
             &dir.path().join("p"),
             test_profile("p"),
@@ -433,7 +437,7 @@ mod tests {
             .expect_err("second activation must fail");
         assert!(matches!(err, AppError::Validation(_)));
         assert!(
-            err.to_string().contains("switch profiles instead"),
+            err.to_string().contains(ALREADY_ACTIVE),
             "unexpected message: {err}"
         );
     }
@@ -509,8 +513,8 @@ mod tests {
     }
 
     #[test_case(None, true ; "never_rescheduled_runs")]
-    #[test_case(Some(25), true ; "stale_by_25h_runs")]
-    #[test_case(Some(24), true ; "exactly_24h_runs")]
+    #[test_case(Some(RESCHEDULE_INTERVAL_HOURS + 1), true ; "past_the_interval_runs")]
+    #[test_case(Some(RESCHEDULE_INTERVAL_HOURS), true ; "exactly_at_the_interval_runs")]
     #[test_case(Some(1), false ; "fresh_1h_skips")]
     fn startup_auto_reschedule_matrix(hours_ago: Option<i64>, expect_run: bool) {
         let dir = tempdir().expect("tempdir");
@@ -657,12 +661,12 @@ mod tests {
 
     #[test_case(
         &RestoreOutcome::Restored { backup_last_mutation: None },
-        Some("") ;
+        Some(BACKUP_ERROR_CLEARED) ;
         "restored_clears_the_error"
     )]
     #[test_case(
         &RestoreOutcome::Failed("boom".to_owned()),
-        Some("Startup restore failed: boom") ;
+        Some(format!("{STARTUP_RESTORE_FAILED}: boom").as_str()) ;
         "failed_records_the_error"
     )]
     #[test_case(
@@ -692,7 +696,7 @@ mod tests {
     fn persist_restore_bookkeeping_survives_a_broken_store() {
         // Best-effort bookkeeping: see persist_restore_bookkeeping
         let dir = tempdir().expect("tempdir");
-        let db_path = dir.path().join("apreswork.db");
+        let db_path = dir.path().join(DB_ENTRY_NAME);
         let store =
             crate::db::sqlite::SqliteStore::new(db_path.to_str().expect("utf-8")).expect("open");
         let conn = rusqlite::Connection::open(&db_path).expect("second connection");
@@ -711,10 +715,8 @@ mod tests {
     }
 
     #[test_case(
-        &RestoreOutcome::Restored {
-            backup_last_mutation: Utc.with_ymd_and_hms(2026, 7, 12, 10, 0, 0).single()
-        },
-        Some("2026-07-12T10:00:00+00:00") ;
+        &RestoreOutcome::Restored { backup_last_mutation: RESTORED_AT.parse().ok() },
+        Some(RESTORED_AT) ;
         "restored_with_timestamp"
     )]
     #[test_case(

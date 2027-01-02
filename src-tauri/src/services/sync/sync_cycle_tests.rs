@@ -13,19 +13,66 @@ use crate::domain::models::GoogleAuthState;
 use crate::domain::models::{Chunk, ChunkSyncState, Task};
 use crate::error::AppError;
 use crate::scheduler::engine::DefaultScheduler;
-use crate::services::sync::{sync_cycle, PushCounts};
+use crate::services::sync::{sync_cycle, PushCounts, CHUNK_EVENT_HEADER};
+use crate::test_support::TestClock;
 use crate::test_support::{calendar::MockCalendarSync, test_now};
 use crate::traits::calendar_sync::{RemoteChunkEvent, SyncOp};
-use crate::traits::storage::{ChunkStore, ChunkSyncStateStore, GoogleAuthStore, Store, TaskStore};
+use crate::traits::scheduling::Scheduler;
+use crate::traits::storage::{ChunkStore, GoogleAuthStore, Store, TaskStore};
 
 use super::test_util::make_trigger;
 
+const SUB_SECOND_REMOTE_DRIFT_NANOS: i64 = 606_881_160;
+const SUB_SECOND_LOCAL_DRIFT_MILLIS: i64 = 606;
+const BASE_QUERY_WINDOW_DAYS: i64 = 31;
+const TASK_DURATION_MINUTES: i64 = 60;
+const TASK_MIN_CHUNK_MINUTES: i64 = 30;
+const TASK_DEADLINE_DAYS: i64 = 30;
+const MASS_DELETE_GUARD_CHUNK_COUNT: u32 = 10;
+const SECOND_CHUNK_OFFSET_HOURS: i64 = 3;
+const MOVED_START_OFFSET_HOURS: i64 = 2;
+const LOCAL_SHIFT_MINUTES: i64 = 30;
+const REMOTE_MOVE_MINUTES: i64 = 30;
+const ORIGINAL_START_OFFSET_MINUTES: i64 = 30;
+const LOCAL_CONFLICT_START_OFFSET_MINUTES: i64 = 90;
+const REMOTE_CONFLICT_START_OFFSET_MINUTES: i64 = 15;
+const LOCAL_EDIT_BUMP_SECONDS: i64 = 5;
+const LOOKBEHIND_WINDOW_DAYS: i64 = 1;
+const TWO_CHUNK_TASK_CHUNK_COUNT: usize = 2;
+const TEST_TASK_TITLE: &str = "Test task";
+const TEST_ETAG: &str = "etag-v1";
+const APP_CALENDAR_ID: &str = "cal-app";
+const CHUNK_DURATION_HOURS: i64 = 1;
+const FIRST_CHUNK_OFFSET_HOURS: i64 = 1;
+const WHOLE_SECOND_DIGITS: u16 = 0;
+const DEADLINE_OVERSHOOT_HOURS: i64 = 1;
+const SINGLE_CHUNK_TASK_CHUNK_COUNT: usize = 1;
+const THREE_CHUNK_TASK_CHUNK_COUNT: usize = 3;
+
+/// Inserts a Scheduled chunk of `CHUNK_DURATION_HOURS` for `task_id` at `start` and returns its
+/// new random UUID id. Panics when the store rejects the chunk.
+fn insert_scheduled_chunk(
+    store: &dyn Store,
+    task_id: &str,
+    start: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> String {
+    let chunk_id = uuid::Uuid::new_v4().to_string();
+    store
+        .create_chunk(&scheduled_chunk(&chunk_id, task_id, start, now))
+        .expect("create chunk");
+    chunk_id
+}
+
+/// Inserts a test task with one chunk at `start` and returns (task id, chunk id). The task has
+/// the default schedule and a deadline `TASK_DEADLINE_DAYS` after `now`. Panics when a store
+/// read or write fails.
 fn insert_task_with_chunk(
     store: &dyn Store,
     start: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> (String, String) {
-    let task_id = uuid::Uuid::now_v7().to_string();
+    let task_id = uuid::Uuid::new_v4().to_string();
 
     let schedule_id = store
         .get_default_schedule()
@@ -34,16 +81,16 @@ fn insert_task_with_chunk(
 
     let task = Task {
         id: task_id.clone(),
-        title: "Test task".to_owned(),
+        title: TEST_TASK_TITLE.to_owned(),
         description: None,
-        duration_minutes: 60,
+        duration_minutes: TASK_DURATION_MINUTES,
         time_logged_minutes: 0,
         priority: crate::domain::enums::Priority::Medium,
         status: TaskStatus::Scheduled,
         start_date: None,
-        deadline: Some(now + Duration::days(30)),
+        deadline: Some(now + Duration::days(TASK_DEADLINE_DAYS)),
         schedule_id,
-        min_chunk_minutes: 30,
+        min_chunk_minutes: TASK_MIN_CHUNK_MINUTES,
         no_split: false,
         recurring_template_id: None,
         expire_at: None,
@@ -54,27 +101,51 @@ fn insert_task_with_chunk(
     };
     store.create_task(&task).expect("create task");
 
-    let chunk_id = insert_extra_chunk(store, &task_id, start, now);
+    let chunk_id = insert_scheduled_chunk(store, &task_id, start, now);
     (task_id, chunk_id)
 }
 
+/// Records a sync base with `CHUNK_EVENT_HEADER` for `chunk_id` that starts at `start` and lasts
+/// `CHUNK_DURATION_HOURS`. Panics when the store rejects the write.
+fn insert_synced_base(
+    store: &dyn Store,
+    chunk_id: &str,
+    event_id: &str,
+    start: DateTime<Utc>,
+    now: DateTime<Utc>,
+) {
+    let end = start + Duration::hours(CHUNK_DURATION_HOURS);
+    insert_sync_base(
+        store,
+        chunk_id,
+        event_id,
+        start,
+        end,
+        CHUNK_EVENT_HEADER,
+        now,
+    );
+}
+
+/// Inserts a sync base for `chunk_id` with etag `TEST_ETAG`, title `TEST_TASK_TITLE`, and
+/// `synced_description`. Panics when the store rejects the write.
 fn insert_sync_base(
     store: &dyn Store,
     chunk_id: &str,
     event_id: &str,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
+    synced_description: &str,
     now: DateTime<Utc>,
 ) {
     store
         .upsert_chunk_sync_state(&ChunkSyncState {
             chunk_id: chunk_id.to_owned(),
             event_id: event_id.to_owned(),
-            etag: Some("etag-v1".to_owned()),
+            etag: Some(TEST_ETAG.to_owned()),
             synced_start: start,
             synced_end: end,
-            synced_title: "Test task".to_owned(),
-            synced_description: "Après Work".to_owned(),
+            synced_title: TEST_TASK_TITLE.to_owned(),
+            synced_description: synced_description.to_owned(),
             updated_at: now,
         })
         .expect("upsert sync base");
@@ -85,25 +156,34 @@ fn insert_sync_base(
 fn make_remote_event(event_id: &str, start: DateTime<Utc>, end: DateTime<Utc>) -> RemoteChunkEvent {
     RemoteChunkEvent {
         event_id: event_id.to_owned(),
-        etag: Some("etag-v1".to_owned()),
+        etag: Some(TEST_ETAG.to_owned()),
         start,
         end,
-        title: "Test task".to_owned(),
-        description: Some("Après Work".to_owned()),
+        title: TEST_TASK_TITLE.to_owned(),
+        description: Some(CHUNK_EVENT_HEADER.to_owned()),
     }
 }
 
 /// Stores the calendar id `APP_CALENDAR_ID` in the Google auth row and returns a connected mock that
 /// holds `events` on that calendar. Panics when the store write fails.
 fn connected_sync(store: &dyn Store, events: Vec<RemoteChunkEvent>) -> MockCalendarSync {
+    set_google_auth_calendar(store, Some(APP_CALENDAR_ID));
+    connected_mock().with_app_calendar(APP_CALENDAR_ID, events)
+}
+
+fn connected_mock() -> MockCalendarSync {
+    MockCalendarSync::new(true, std::collections::HashMap::new())
+}
+
+/// Writes the Google auth row with `calendar_id` and no connection time. Panics when the store
+/// write fails.
+fn set_google_auth_calendar(store: &dyn Store, calendar_id: Option<&str>) {
     store
         .set_google_auth(&GoogleAuthState {
-            calendar_id: Some("cal-app".to_owned()),
+            calendar_id: calendar_id.map(str::to_owned),
             connected_at: None,
         })
         .expect("set google auth");
-    MockCalendarSync::new(true, std::collections::HashMap::new())
-        .with_app_calendar("cal-app", events)
 }
 
 fn run_cycle(
@@ -111,8 +191,17 @@ fn run_cycle(
     sync: &MockCalendarSync,
     now: DateTime<Utc>,
 ) -> Result<PushCounts, AppError> {
+    run_cycle_with(store, sync, &DefaultScheduler, now)
+}
+
+fn run_cycle_with(
+    store: &Arc<SqliteStore>,
+    sync: &MockCalendarSync,
+    scheduler: &dyn Scheduler,
+    now: DateTime<Utc>,
+) -> Result<PushCounts, AppError> {
     let trigger = make_trigger(store);
-    sync_cycle(store.as_ref(), sync, &DefaultScheduler, &trigger, now)
+    sync_cycle(store.as_ref(), sync, scheduler, &trigger, now, &TestClock)
 }
 
 /// Creates a task with one chunk that starts `FIRST_CHUNK_OFFSET_HOURS` after `now` and lasts
@@ -123,18 +212,28 @@ fn seed_synced_chunk(
     event_id: &str,
     now: DateTime<Utc>,
 ) -> (String, String, DateTime<Utc>, DateTime<Utc>) {
-    let start = now + Duration::hours(1);
-    let end = start + Duration::hours(1);
+    let start = now + Duration::hours(FIRST_CHUNK_OFFSET_HOURS);
+    let end = start + Duration::hours(CHUNK_DURATION_HOURS);
     let (task_id, chunk_id) = insert_task_with_chunk(store, start, now);
-    insert_sync_base(store, &chunk_id, event_id, start, end, now);
+    insert_synced_base(store, &chunk_id, event_id, start, now);
     (task_id, chunk_id, start, end)
 }
 
 /// Returns the sync bases from `now` to `BASE_QUERY_WINDOW_DAYS` days later. Panics when the
 /// query fails.
 fn bases_in_next_month(store: &dyn Store, now: DateTime<Utc>) -> Vec<ChunkSyncState> {
+    bases_from_window(store, now, now)
+}
+
+/// Returns the sync bases from `from` to `BASE_QUERY_WINDOW_DAYS` days after `now`. Panics when
+/// the query fails.
+fn bases_from_window(
+    store: &dyn Store,
+    from: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Vec<ChunkSyncState> {
     store
-        .get_chunk_sync_states_in_range(now, now + Duration::days(31))
+        .get_chunk_sync_states_in_range(from, now + Duration::days(BASE_QUERY_WINDOW_DAYS))
         .expect("get bases")
 }
 
@@ -145,7 +244,7 @@ fn scheduled_chunk(id: &str, task_id: &str, start: DateTime<Utc>, now: DateTime<
         id: id.to_owned(),
         task_id: task_id.to_owned(),
         start_time: start,
-        end_time: start + Duration::hours(1),
+        end_time: start + Duration::hours(CHUNK_DURATION_HOURS),
         status: ChunkStatus::Scheduled,
         is_fixed: false,
         logged_minutes: None,
@@ -178,10 +277,10 @@ struct TwoChunkTask {
 fn two_chunk_task() -> TwoChunkTask {
     let store = Arc::new(SqliteStore::new_in_memory());
     let now = test_now();
-    let start1 = now + Duration::hours(1);
-    let start2 = now + Duration::hours(3);
+    let start1 = now + Duration::hours(FIRST_CHUNK_OFFSET_HOURS);
+    let start2 = now + Duration::hours(SECOND_CHUNK_OFFSET_HOURS);
     let (task_id, chunk1) = insert_task_with_chunk(store.as_ref(), start1, now);
-    let chunk2 = insert_extra_chunk(store.as_ref(), &task_id, start2, now);
+    let chunk2 = insert_scheduled_chunk(store.as_ref(), &task_id, start2, now);
     TwoChunkTask {
         store,
         now,
@@ -231,9 +330,7 @@ fn run_cycle_one_remote(
     now: DateTime<Utc>,
     remote: RemoteChunkEvent,
 ) -> Vec<SyncOp> {
-    let sync = connected_sync(store.as_ref(), vec![remote]);
-    run_cycle(store, &sync, now).expect("sync_cycle ok");
-    sync.get_recorded_sync_ops()
+    push_events(store, now, vec![remote]).1
 }
 
 /// Returns a new in-memory store and `test_now()`, with a Google auth row that has no calendar
@@ -241,12 +338,7 @@ fn run_cycle_one_remote(
 fn store_with_no_calendar_id() -> (Arc<SqliteStore>, DateTime<Utc>) {
     let store = Arc::new(SqliteStore::new_in_memory());
     let now = test_now();
-    store
-        .set_google_auth(&GoogleAuthState {
-            calendar_id: None,
-            connected_at: None,
-        })
-        .expect("set google auth");
+    set_google_auth_calendar(store.as_ref(), None);
     (store, now)
 }
 
@@ -254,11 +346,15 @@ fn store_with_no_calendar_id() -> (Arc<SqliteStore>, DateTime<Utc>) {
 fn no_op_when_provider_unavailable() {
     let store = Arc::new(SqliteStore::new_in_memory());
     let sync = MockCalendarSync::default(); // available=false
-    let scheduler = DefaultScheduler;
-    let trigger = make_trigger(&store);
     let now = test_now();
+    // A chunk with no sync base: an available provider gets a Create op for it.
+    insert_task_with_chunk(
+        store.as_ref(),
+        now + Duration::hours(FIRST_CHUNK_OFFSET_HOURS),
+        now,
+    );
 
-    sync_cycle(store.as_ref(), &sync, &scheduler, &trigger, now).expect("sync_cycle ok");
+    run_cycle(&store, &sync, now).expect("sync_cycle ok");
 
     assert!(
         sync.get_recorded_sync_ops().is_empty(),
@@ -270,7 +366,7 @@ fn no_op_when_provider_unavailable() {
 fn creates_event_for_new_chunk() {
     let store = Arc::new(SqliteStore::new_in_memory());
     let now = test_now();
-    let chunk_start = now + Duration::hours(1);
+    let chunk_start = now + Duration::hours(FIRST_CHUNK_OFFSET_HOURS);
 
     let (_task_id, chunk_id) = insert_task_with_chunk(store.as_ref(), chunk_start, now);
 
@@ -305,12 +401,12 @@ fn updates_locally_changed_chunk() {
     let (_task_id, chunk_id, original_start, original_end) =
         seed_synced_chunk(store.as_ref(), "ev-1", now);
 
-    let new_start = original_start + Duration::minutes(30);
-    let new_end = new_start + Duration::hours(1);
+    let new_start = original_start + Duration::minutes(LOCAL_SHIFT_MINUTES);
+    let new_end = new_start + Duration::hours(CHUNK_DURATION_HOURS);
     let mut chunk = store.get_chunk(&chunk_id).expect("get chunk").unwrap();
     chunk.start_time = new_start;
     chunk.end_time = new_end;
-    chunk.updated_at = now + Duration::seconds(1);
+    chunk.updated_at = now + Duration::seconds(LOCAL_EDIT_BUMP_SECONDS);
     store.update_chunk(&chunk).expect("update chunk");
 
     // Remote has original time (= base) → local changed → Update.
@@ -351,14 +447,19 @@ fn sub_second_remote_drift_is_not_a_remote_change() {
     let store = Arc::new(SqliteStore::new_in_memory());
     let now = test_now();
     // Chunk + base carry sub-second precision (as pre-fix syncs recorded).
-    let start = (now + Duration::hours(1)).trunc_subsecs(0) + Duration::nanoseconds(606_881_160);
-    let end = start + Duration::hours(1);
+    let start = (now + Duration::hours(FIRST_CHUNK_OFFSET_HOURS))
+        .trunc_subsecs(WHOLE_SECOND_DIGITS)
+        + Duration::nanoseconds(SUB_SECOND_REMOTE_DRIFT_NANOS);
+    let end = start + Duration::hours(CHUNK_DURATION_HOURS);
 
     let (_task_id, chunk_id) = insert_task_with_chunk(store.as_ref(), start, now);
-    insert_sync_base(store.as_ref(), &chunk_id, "ev-drift", start, end, now);
+    insert_synced_base(store.as_ref(), &chunk_id, "ev-drift", start, now);
 
-    // Remote echoes the same instants truncated to whole seconds.
-    let remote = make_remote_event("ev-drift", start.trunc_subsecs(0), end.trunc_subsecs(0));
+    let remote = make_remote_event(
+        "ev-drift",
+        start.trunc_subsecs(WHOLE_SECOND_DIGITS),
+        end.trunc_subsecs(WHOLE_SECOND_DIGITS),
+    );
     let (counts, ops) = push_events(&store, now, vec![remote]);
     assert_noop(&ops, counts);
 
@@ -373,20 +474,13 @@ fn sub_second_remote_drift_is_not_a_remote_change() {
 fn sub_second_local_drift_is_not_a_local_change() {
     let store = Arc::new(SqliteStore::new_in_memory());
     let now = test_now();
-    let base_start = (now + Duration::hours(1)).trunc_subsecs(0);
-    let base_end = base_start + Duration::hours(1);
+    let base_start =
+        (now + Duration::hours(FIRST_CHUNK_OFFSET_HOURS)).trunc_subsecs(WHOLE_SECOND_DIGITS);
+    let base_end = base_start + Duration::hours(CHUNK_DURATION_HOURS);
 
-    // Chunk sits 606ms after the whole-second base.
-    let chunk_start = base_start + Duration::milliseconds(606);
+    let chunk_start = base_start + Duration::milliseconds(SUB_SECOND_LOCAL_DRIFT_MILLIS);
     let (_task_id, chunk_id) = insert_task_with_chunk(store.as_ref(), chunk_start, now);
-    insert_sync_base(
-        store.as_ref(),
-        &chunk_id,
-        "ev-local",
-        base_start,
-        base_end,
-        now,
-    );
+    insert_synced_base(store.as_ref(), &chunk_id, "ev-local", base_start, now);
 
     let remote = make_remote_event("ev-local", base_start, base_end);
     let (counts, ops) = push_events(&store, now, vec![remote]);
@@ -394,7 +488,7 @@ fn sub_second_local_drift_is_not_a_local_change() {
 }
 
 #[test]
-fn remote_delete_removes_local_chunk_and_reschedules() {
+fn remote_delete_removes_local_chunk_and_sync_base() {
     let (store, now, chunk_id) = store_with_synced_chunk("ev-gone");
 
     let sync = connected_sync(store.as_ref(), vec![]);
@@ -407,9 +501,11 @@ fn remote_delete_removes_local_chunk_and_reschedules() {
     );
 
     // Sync base must be gone (cascaded via ON DELETE CASCADE).
-    let bases = store
-        .get_chunk_sync_states_in_range(now - Duration::days(1), now + Duration::days(31))
-        .expect("get bases");
+    let bases = bases_from_window(
+        store.as_ref(),
+        now - Duration::days(LOOKBEHIND_WINDOW_DAYS),
+        now,
+    );
     assert!(bases.is_empty(), "sync base must cascade-delete with chunk");
 
     let ops = sync.get_recorded_sync_ops();
@@ -437,9 +533,8 @@ fn reschedule_error_after_remote_delete_propagates() {
     let (store, now, chunk_id) = store_with_synced_chunk("ev-gone");
 
     let sync = connected_sync(store.as_ref(), vec![]);
-    let trigger = make_trigger(&store);
 
-    let err = sync_cycle(store.as_ref(), &sync, &FailingScheduler, &trigger, now).unwrap_err();
+    let err = run_cycle_with(&store, &sync, &FailingScheduler, now).unwrap_err();
     assert!(
         matches!(&err, AppError::Internal(msg) if msg.contains("scheduler failed")),
         "reschedule failure must propagate, got: {err:?}"
@@ -457,18 +552,10 @@ fn mass_delete_guard_aborts() {
     let store = Arc::new(SqliteStore::new_in_memory());
     let now = test_now();
 
-    for i in 0..10u32 {
+    for i in 0..MASS_DELETE_GUARD_CHUNK_COUNT {
         let start = now + Duration::hours(i64::from(i) + 1);
-        let end = start + Duration::hours(1);
         let (_, chunk_id) = insert_task_with_chunk(store.as_ref(), start, now);
-        insert_sync_base(
-            store.as_ref(),
-            &chunk_id,
-            &format!("ev-{i}"),
-            start,
-            end,
-            now,
-        );
+        insert_synced_base(store.as_ref(), &chunk_id, &format!("ev-{i}"), start, now);
     }
 
     // Remote returns no events → would delete every chunk.
@@ -486,9 +573,8 @@ fn honors_valid_remote_move() {
     let now = test_now();
     let (_task_id, chunk_id, _, _) = seed_synced_chunk(store.as_ref(), "ev-move", now);
 
-    // Remote moved the event to T+2h–T+3h.
-    let new_start = now + Duration::hours(2);
-    let new_end = new_start + Duration::hours(1);
+    let new_start = now + Duration::hours(MOVED_START_OFFSET_HOURS);
+    let new_end = new_start + Duration::hours(CHUNK_DURATION_HOURS);
     let remote = make_remote_event("ev-move", new_start, new_end);
     let sync = connected_sync(store.as_ref(), vec![remote]);
     run_cycle(&store, &sync, now).expect("sync_cycle ok");
@@ -507,22 +593,8 @@ fn honors_valid_remote_move() {
     assert_single_base_times(store.as_ref(), now, new_start, new_end);
 }
 
-/// Insert a second scheduled chunk for an existing task. Returns its id.
-fn insert_extra_chunk(
-    store: &dyn Store,
-    task_id: &str,
-    start: DateTime<Utc>,
-    now: DateTime<Utc>,
-) -> String {
-    let chunk_id = uuid::Uuid::now_v7().to_string();
-    store
-        .create_chunk(&scheduled_chunk(&chunk_id, task_id, start, now))
-        .expect("create extra chunk");
-    chunk_id
-}
-
 #[test]
-fn remote_delete_of_both_chunks_same_task_dedups_reschedule() {
+fn remote_delete_of_both_chunks_same_task_deletes_both() {
     let TwoChunkTask {
         store,
         now,
@@ -531,22 +603,8 @@ fn remote_delete_of_both_chunks_same_task_dedups_reschedule() {
         start1,
         start2,
     } = two_chunk_task();
-    insert_sync_base(
-        store.as_ref(),
-        &chunk1,
-        "ev-1",
-        start1,
-        start1 + Duration::hours(1),
-        now,
-    );
-    insert_sync_base(
-        store.as_ref(),
-        &chunk2,
-        "ev-2",
-        start2,
-        start2 + Duration::hours(1),
-        now,
-    );
+    insert_synced_base(store.as_ref(), &chunk1, "ev-1", start1, now);
+    insert_synced_base(store.as_ref(), &chunk2, "ev-2", start2, now);
 
     // Remote deleted both events (2 of 2 stays under the max(5, n/2) guard).
     let sync = connected_sync(store.as_ref(), vec![]);
@@ -574,31 +632,44 @@ fn accepts_two_remote_moves_on_same_task() {
     } = two_chunk_task();
     // Bases must carry the multi-chunk descriptions or the content-changed
     // comparison would route to case G (app wins) instead of accepting the move.
-    for (chunk_id, event_id, start, part) in
-        [(&chunk1, "ev-1", start1, 1), (&chunk2, "ev-2", start2, 2)]
+    let task_id = store
+        .get_chunk(&chunk1)
+        .expect("get chunk1")
+        .unwrap()
+        .task_id;
+    let task = store.get_task(&task_id).expect("get task").unwrap();
+    for (index, (chunk_id, event_id, start)) in
+        [(&chunk1, "ev-1", start1), (&chunk2, "ev-2", start2)]
+            .into_iter()
+            .enumerate()
     {
-        store
-            .upsert_chunk_sync_state(&ChunkSyncState {
-                chunk_id: (*chunk_id).clone(),
-                event_id: event_id.to_owned(),
-                etag: Some("etag-v1".to_owned()),
-                synced_start: start,
-                synced_end: start + Duration::hours(1),
-                synced_title: "Test task".to_owned(),
-                synced_description: format!("Part {part} of 2 — Après Work"),
-                updated_at: now,
-            })
-            .expect("upsert sync base");
+        insert_sync_base(
+            store.as_ref(),
+            chunk_id,
+            event_id,
+            start,
+            start + Duration::hours(CHUNK_DURATION_HOURS),
+            &super::make_chunk_description(&task, index, TWO_CHUNK_TASK_CHUNK_COUNT),
+            now,
+        );
     }
 
-    // Remote moved both events forward 30 minutes (still before the deadline).
-    let moved1 = start1 + Duration::minutes(30);
-    let moved2 = start2 + Duration::minutes(30);
+    // Remote moved both events forward (still before the deadline).
+    let moved1 = start1 + Duration::minutes(REMOTE_MOVE_MINUTES);
+    let moved2 = start2 + Duration::minutes(REMOTE_MOVE_MINUTES);
     let sync = connected_sync(
         store.as_ref(),
         vec![
-            make_remote_event("ev-1", moved1, moved1 + Duration::hours(1)),
-            make_remote_event("ev-2", moved2, moved2 + Duration::hours(1)),
+            make_remote_event(
+                "ev-1",
+                moved1,
+                moved1 + Duration::hours(CHUNK_DURATION_HOURS),
+            ),
+            make_remote_event(
+                "ev-2",
+                moved2,
+                moved2 + Duration::hours(CHUNK_DURATION_HOURS),
+            ),
         ],
     );
     run_cycle(&store, &sync, now).expect("sync_cycle ok");
@@ -662,8 +733,8 @@ fn content_change_triggers_update_op(change_title: bool) {
 fn reverts_invalid_remote_move_past_deadline() {
     let store = Arc::new(SqliteStore::new_in_memory());
     let now = test_now();
-    let original_start = now + Duration::minutes(30);
-    let original_end = original_start + Duration::hours(1);
+    let original_start = now + Duration::minutes(ORIGINAL_START_OFFSET_MINUTES);
+    let original_end = original_start + Duration::hours(CHUNK_DURATION_HOURS);
 
     let (task_id, chunk_id) = insert_task_with_chunk(store.as_ref(), original_start, now);
 
@@ -671,17 +742,9 @@ fn reverts_invalid_remote_move_past_deadline() {
     task.deadline = Some(original_end);
     store.update_task(&task).expect("update task");
 
-    insert_sync_base(
-        store.as_ref(),
-        &chunk_id,
-        "ev-revert",
-        original_start,
-        original_end,
-        now,
-    );
+    insert_synced_base(store.as_ref(), &chunk_id, "ev-revert", original_start, now);
 
-    // Remote moved event end PAST the deadline.
-    let bad_end = original_end + Duration::hours(1);
+    let bad_end = original_end + Duration::hours(DEADLINE_OVERSHOOT_HOURS);
     let remote = make_remote_event("ev-revert", original_start, bad_end);
     let ops = run_cycle_one_remote(&store, now, remote);
     assert_eq!(ops.len(), 1, "must revert with an Update op");
@@ -699,33 +762,20 @@ fn conflict_app_wins() {
     let store = Arc::new(SqliteStore::new_in_memory());
     let now = test_now();
 
-    // Base (synced) times: T+0 – T+1h.
-    let base_start = now + Duration::hours(1);
-    let base_end = base_start + Duration::hours(1);
+    let base_start = now + Duration::hours(FIRST_CHUNK_OFFSET_HOURS);
 
-    // Local chunk moved to T+30min – T+1h30min.
-    let local_start = now + Duration::minutes(30 + 60);
-    let local_end = local_start + Duration::hours(1);
+    let local_start = now + Duration::minutes(LOCAL_CONFLICT_START_OFFSET_MINUTES);
+    let local_end = local_start + Duration::hours(CHUNK_DURATION_HOURS);
 
     let (_, chunk_id) = insert_task_with_chunk(store.as_ref(), local_start, now);
     let mut chunk = store.get_chunk(&chunk_id).expect("get chunk").unwrap();
-    chunk.start_time = local_start;
-    chunk.end_time = local_end;
-    chunk.updated_at = now + Duration::seconds(5);
+    chunk.updated_at = now + Duration::seconds(LOCAL_EDIT_BUMP_SECONDS);
     store.update_chunk(&chunk).expect("update chunk");
 
-    insert_sync_base(
-        store.as_ref(),
-        &chunk_id,
-        "ev-conflict",
-        base_start,
-        base_end,
-        now,
-    );
+    insert_synced_base(store.as_ref(), &chunk_id, "ev-conflict", base_start, now);
 
-    // Remote also changed: moved to T+15min – T+1h15min (different from base).
-    let remote_start = base_start + Duration::minutes(15);
-    let remote_end = remote_start + Duration::hours(1);
+    let remote_start = base_start + Duration::minutes(REMOTE_CONFLICT_START_OFFSET_MINUTES);
+    let remote_end = remote_start + Duration::hours(CHUNK_DURATION_HOURS);
     let remote = make_remote_event("ev-conflict", remote_start, remote_end);
     let ops = run_cycle_one_remote(&store, now, remote);
     assert_eq!(ops.len(), 1, "must issue exactly one Update op");
@@ -740,8 +790,8 @@ fn conflict_app_wins() {
 fn orphaned_remote_event_deleted() {
     let store = Arc::new(SqliteStore::new_in_memory());
     let now = test_now();
-    let start = now + Duration::hours(1);
-    let end = start + Duration::hours(1);
+    let start = now + Duration::hours(FIRST_CHUNK_OFFSET_HOURS);
+    let end = start + Duration::hours(CHUNK_DURATION_HOURS);
 
     // No local chunks, no sync bases — but remote has one app-owned event.
     let remote = make_remote_event("ev-orphan", start, end);
@@ -767,8 +817,7 @@ fn ensure_calendar_error_propagates() {
     // No calendar_id in google_auth → triggers ensure_app_calendar.
     let (store, now) = store_with_no_calendar_id();
 
-    let sync =
-        MockCalendarSync::new(true, std::collections::HashMap::new()).with_ensure_calendar_error();
+    let sync = connected_mock().with_ensure_calendar_error();
     let err = run_cycle(&store, &sync, now).unwrap_err();
     assert!(
         matches!(err, AppError::CalendarSync(_)),
@@ -780,8 +829,7 @@ fn ensure_calendar_error_propagates() {
 fn stores_calendar_id_when_none_present() {
     let (store, now) = store_with_no_calendar_id();
 
-    let sync = MockCalendarSync::new(true, std::collections::HashMap::new())
-        .with_app_calendar("new-cal-id", vec![]);
+    let sync = connected_mock().with_app_calendar("new-cal-id", vec![]);
     run_cycle(&store, &sync, now).expect("sync_cycle ok");
 
     let auth = store
@@ -799,7 +847,7 @@ fn stores_calendar_id_when_none_present() {
 fn execute_sync_ops_error_propagates() {
     let store = Arc::new(SqliteStore::new_in_memory());
     let now = test_now();
-    let chunk_start = now + Duration::hours(1);
+    let chunk_start = now + Duration::hours(FIRST_CHUNK_OFFSET_HOURS);
 
     insert_task_with_chunk(store.as_ref(), chunk_start, now);
 
@@ -819,7 +867,7 @@ fn make_chunk_description_single_chunk(description: Option<&str>, expected: &str
         description: description.map(str::to_owned),
         ..crate::domain::models::Task::test_default()
     };
-    let desc = super::make_chunk_description(&task, 0, 1);
+    let desc = super::make_chunk_description(&task, 0, SINGLE_CHUNK_TASK_CHUNK_COUNT);
     assert_eq!(desc, expected);
 }
 
@@ -829,7 +877,7 @@ fn make_chunk_description_multi_chunk_with_description() {
         description: Some("Long project".to_owned()),
         ..crate::domain::models::Task::test_default()
     };
-    let desc = super::make_chunk_description(&task, 1, 3);
+    let desc = super::make_chunk_description(&task, 1, THREE_CHUNK_TASK_CHUNK_COUNT);
     assert_eq!(desc, "Part 2 of 3 — Après Work\n\nLong project");
 }
 
@@ -839,7 +887,7 @@ fn upsert_chunk_sync_base_no_ops_when_owning_task_missing() {
     // state) is skipped, leaving no sync base.
     let store = SqliteStore::new_in_memory();
     let now = test_now();
-    let start = now + Duration::hours(1);
+    let start = now + Duration::hours(FIRST_CHUNK_OFFSET_HOURS);
     let orphan = scheduled_chunk("orphan-chunk", "no-such-task", start, now);
 
     super::upsert_chunk_sync_base(&store, &orphan, "ev-orphan", None, now)

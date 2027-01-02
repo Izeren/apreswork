@@ -20,8 +20,8 @@ use crate::domain::models::{Chunk, Task};
 use crate::error::AppError;
 use crate::scheduler::slot_finder::{subtract_intervals, OccupiedInterval};
 use crate::traits::scheduling::{
-    scheduling_order, AvailableSlot, ScheduleInput, ScheduleResult, ScheduleWarning, Scheduler,
-    WarningKind,
+    remaining_minutes, scheduling_order, AvailableSlot, ScheduleInput, ScheduleResult,
+    ScheduleWarning, Scheduler, WarningKind,
 };
 
 /// Stateless default scheduler implementing the greedy placement algorithm.
@@ -50,28 +50,61 @@ fn deferred_beyond_horizon(task: &Task, horizon_end: DateTime<Utc>) -> bool {
 /// remaining minutes.
 fn warn_if_fixed_past_deadline(
     task: &Task,
-    fixed_by_task: &HashMap<String, Vec<&Chunk>>,
+    fixed_by_task: &HashMap<&str, Vec<&Chunk>>,
+    warnings: &mut Vec<ScheduleWarning>,
+) {
+    let fixed = fixed_by_task.get(task.id.as_str()).into_iter().flatten();
+    warn_if_latest_end_past_deadline(task, fixed.copied(), warnings);
+}
+
+/// Adds a `DeadlineViolation` warning for `task` when the latest end of `chunks` is after its
+/// deadline. Nothing is added when the task has no deadline, and nothing is added when `chunks`
+/// is empty.
+fn warn_if_latest_end_past_deadline<'a>(
+    task: &Task,
+    chunks: impl IntoIterator<Item = &'a Chunk>,
     warnings: &mut Vec<ScheduleWarning>,
 ) {
     if let Some(deadline) = task.deadline {
-        if let Some(latest_fixed_end) = fixed_by_task
-            .get(&task.id)
-            .and_then(|chunks| chunks.iter().map(|c| c.end_time).max())
-        {
-            if latest_fixed_end > deadline {
-                warnings.push(ScheduleWarning {
-                    task_id: task.id.clone(),
-                    task_title: task.title.clone(),
-                    kind: WarningKind::DeadlineViolation {
-                        deadline,
-                        earliest_completion: latest_fixed_end,
-                    },
-                });
-            }
+        if let Some(latest_end) = chunks.into_iter().map(|c| c.end_time).max() {
+            push_deadline_violation(warnings, task, deadline, latest_end);
         }
     }
 }
 
+fn push_warning(warnings: &mut Vec<ScheduleWarning>, task: &Task, kind: WarningKind) {
+    warnings.push(ScheduleWarning {
+        task_id: task.id.clone(),
+        task_title: task.title.clone(),
+        kind,
+    });
+}
+
+/// Adds a `DeadlineViolation` warning for `task` when `earliest_completion` is after `deadline`.
+/// A completion at the deadline adds nothing.
+fn push_deadline_violation(
+    warnings: &mut Vec<ScheduleWarning>,
+    task: &Task,
+    deadline: DateTime<Utc>,
+    earliest_completion: DateTime<Utc>,
+) {
+    if earliest_completion > deadline {
+        push_warning(
+            warnings,
+            task,
+            WarningKind::DeadlineViolation {
+                deadline,
+                earliest_completion,
+            },
+        );
+    }
+}
+
+/// Places the tasks into the slots left after the fixed chunks. Tasks are placed in
+/// `scheduling_order`, so higher priority takes slots first. A task with no remaining minutes is
+/// skipped, and it adds a `DeadlineViolation` warning when its fixed chunks end after its
+/// deadline. A task with remaining minutes that `deferred_beyond_horizon` selects is skipped
+/// without a warning. Returns the placed chunks and the warnings.
 // TODO(too-many-lines): split; task 019f9907-ed75-7552-8051-5fe4ffd2e01b
 #[allow(clippy::too_many_lines)]
 fn schedule_impl(input: ScheduleInput) -> ScheduleResult {
@@ -89,14 +122,13 @@ fn schedule_impl(input: ScheduleInput) -> ScheduleResult {
     let remaining_by_task: HashMap<String, i64> = tasks
         .iter()
         .map(|task| {
-            let fixed_minutes: i64 = fixed_by_task.get(&task.id).map_or(0, |chunks| {
+            let fixed_minutes: i64 = fixed_by_task.get(task.id.as_str()).map_or(0, |chunks| {
                 chunks
                     .iter()
                     .map(|c| (c.end_time - c.start_time).num_minutes())
                     .sum()
             });
-            let remaining = task.duration_minutes - task.time_logged_minutes - fixed_minutes;
-            (task.id.clone(), remaining.max(0))
+            (task.id.clone(), remaining_minutes(task, fixed_minutes))
         })
         .collect();
 
@@ -152,29 +184,8 @@ fn schedule_impl(input: ScheduleInput) -> ScheduleResult {
         // this check has two gaps: (a) if a fixed chunk ends after the deadline but
         // the latest *placed* chunk does not, no warning fires at all; (b) if no
         // chunk is placed (Unschedulable) but fixed chunks extend past the deadline,
-        // the deadline check is skipped entirely.  Track as a dedicated follow-up.
-        if placed.len() > task_placed_before {
-            if let Some(deadline) = task.deadline {
-                // Safety: the guard `placed.len() > task_placed_before` ensures
-                // the slice is non-empty, so `.max()` returns `Some`.
-                if let Some(latest_end) = placed[task_placed_before..]
-                    .iter()
-                    .map(|c| c.end_time)
-                    .max()
-                {
-                    if latest_end > deadline {
-                        warnings.push(ScheduleWarning {
-                            task_id: task.id.clone(),
-                            task_title: task.title.clone(),
-                            kind: WarningKind::DeadlineViolation {
-                                deadline,
-                                earliest_completion: latest_end,
-                            },
-                        });
-                    }
-                }
-            }
-        }
+        // the deadline check is skipped entirely.
+        warn_if_latest_end_past_deadline(task, &placed[task_placed_before..], &mut warnings);
     }
 
     ScheduleResult {
@@ -197,12 +208,11 @@ fn apply_break(
     max_cont: i64,
     min_break: i64,
 ) -> DateTime<Utc> {
-    // Look up the most recent entry whose end time is ≤ slot_start.
-    if let Some((&prev_end, &prev_cumulative)) = timeline.range(..=slot_start).next_back() {
-        if prev_end == slot_start && prev_cumulative >= max_cont {
-            // Adjacent and budget exhausted — force a break.
-            return slot_start + Duration::minutes(min_break);
-        }
+    if timeline
+        .get(&slot_start)
+        .is_some_and(|&cumulative| cumulative >= max_cont)
+    {
+        return slot_start + Duration::minutes(min_break);
     }
     slot_start
 }
@@ -223,18 +233,10 @@ fn update_timeline(
     chunk_duration: i64,
     max_cont: i64,
 ) {
-    let mut cumulative = chunk_duration;
+    let carried = timeline.get(&chunk_start).copied().unwrap_or(0);
 
-    // Carry forward from an adjacent predecessor.
-    if let Some((&prev_end, &prev_cumulative)) = timeline.range(..=chunk_start).next_back() {
-        if prev_end == chunk_start {
-            cumulative = prev_cumulative + chunk_duration;
-        }
-    }
-
-    // Cap at max_cont to avoid unbounded growth (no_split tasks that exceed
-    // the budget are capped here for timeline accounting purposes).
-    cumulative = cumulative.min(max_cont);
+    // The cap avoids unbounded growth. See place_no_split for tasks over the budget.
+    let cumulative = (carried + chunk_duration).min(max_cont);
 
     timeline.insert(chunk_end, cumulative);
 }
@@ -261,43 +263,29 @@ struct PlacementState<'a> {
 /// called so that a break is enforced after it for subsequent tasks.
 /// If no slot fits, an `Unschedulable` warning is added and the task is not placed.
 fn place_no_split(task: &Task, remaining: i64, state: &mut PlacementState) {
-    let duration = remaining;
-
     for slot_idx in 0..state.free_slots.len() {
-        let slot = state.free_slots[slot_idx].clone();
-        if !is_eligible(&slot, task) {
+        let slot = &state.free_slots[slot_idx];
+        if !is_eligible(slot, task) {
             continue;
         }
 
         let eff_start = apply_break(slot.start, state.timeline, state.max_cont, state.min_break);
         let available = (slot.end - eff_start).num_minutes();
-        if available < duration {
+        if available < remaining {
             continue;
         }
 
-        // Found a slot — place the chunk.
-        let chunk = make_chunk(task, eff_start, duration, state.now);
-        let chunk_end = eff_start + Duration::minutes(duration);
-        consume_slot(state.free_slots, slot_idx, eff_start, chunk_end);
-        update_timeline(
-            state.timeline,
-            eff_start,
-            chunk_end,
-            duration,
-            state.max_cont,
-        );
-        state.placed.push(chunk);
+        commit_chunk(task, slot_idx, eff_start, remaining, state);
         return;
     }
 
-    // No eligible slot found.
-    state.warnings.push(ScheduleWarning {
-        task_id: task.id.clone(),
-        task_title: task.title.clone(),
-        kind: WarningKind::Unschedulable {
-            reason: format!("no single slot large enough for {duration} minutes (no_split=true)"),
+    push_warning(
+        state.warnings,
+        task,
+        WarningKind::Unschedulable {
+            reason: format!("no single slot large enough for {remaining} minutes (no_split=true)"),
         },
-    });
+    );
 }
 
 /// Place a splittable task greedily across multiple slots, respecting
@@ -312,9 +300,9 @@ fn place_splittable(task: &Task, remaining: i64, state: &mut PlacementState) {
     let mut slot_idx = 0usize;
 
     while remaining > 0 && slot_idx < state.free_slots.len() {
-        let slot = state.free_slots[slot_idx].clone();
+        let slot = &state.free_slots[slot_idx];
 
-        if !is_eligible(&slot, task) {
+        if !is_eligible(slot, task) {
             slot_idx += 1;
             continue;
         }
@@ -330,22 +318,7 @@ fn place_splittable(task: &Task, remaining: i64, state: &mut PlacementState) {
 
         let mut chunk_dur = remaining.min(available_in_slot);
 
-        // Cap at remaining continuous budget.
-        let cont_budget = {
-            let prev_cumulative = state
-                .timeline
-                .range(..=eff_start)
-                .next_back()
-                .and_then(|(&prev_end, &prev_cum)| {
-                    if prev_end == eff_start {
-                        Some(prev_cum)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(0);
-            state.max_cont - prev_cumulative
-        };
+        let cont_budget = state.max_cont - state.timeline.get(&eff_start).copied().unwrap_or(0);
         chunk_dur = chunk_dur.min(cont_budget);
 
         if chunk_dur < task.min_chunk_minutes {
@@ -363,33 +336,37 @@ fn place_splittable(task: &Task, remaining: i64, state: &mut PlacementState) {
             }
         }
 
-        let chunk = make_chunk(task, eff_start, chunk_dur, state.now);
-        let chunk_end = eff_start + Duration::minutes(chunk_dur);
-        consume_slot(state.free_slots, slot_idx, eff_start, chunk_end);
-        update_timeline(
-            state.timeline,
-            eff_start,
-            chunk_end,
-            chunk_dur,
-            state.max_cont,
-        );
-        state.placed.push(chunk);
+        commit_chunk(task, slot_idx, eff_start, chunk_dur, state);
         remaining -= chunk_dur;
         // Do NOT increment slot_idx — consume_slot may have left a remainder
         // fragment at the same index.
     }
 
     if remaining > 0 {
-        state.warnings.push(ScheduleWarning {
-            task_id: task.id.clone(),
-            task_title: task.title.clone(),
-            kind: WarningKind::Unschedulable {
+        push_warning(
+            state.warnings,
+            task,
+            WarningKind::Unschedulable {
                 reason: format!(
                     "{remaining} minutes could not be scheduled (insufficient slot capacity)"
                 ),
             },
-        });
+        );
     }
+}
+
+fn commit_chunk(
+    task: &Task,
+    slot_idx: usize,
+    start: DateTime<Utc>,
+    duration_minutes: i64,
+    state: &mut PlacementState,
+) {
+    let chunk = make_chunk(task, start, duration_minutes, state.now);
+    let end = chunk.end_time;
+    consume_slot(state.free_slots, slot_idx, start, end);
+    update_timeline(state.timeline, start, end, duration_minutes, state.max_cont);
+    state.placed.push(chunk);
 }
 
 /// Remove the slot at `slot_idx` and insert up to two fragments for the
@@ -454,8 +431,13 @@ fn make_chunk(
     duration_minutes: i64,
     now: DateTime<Utc>,
 ) -> Chunk {
+    let stamp = uuid::Timestamp::from_unix(
+        uuid::NoContext,
+        u64::try_from(now.timestamp()).unwrap_or_default(),
+        now.timestamp_subsec_nanos(),
+    );
     Chunk {
-        id: uuid::Uuid::now_v7().to_string(),
+        id: uuid::Uuid::new_v7(stamp).to_string(),
         task_id: task.id.clone(),
         start_time: start,
         end_time: start + Duration::minutes(duration_minutes),
@@ -469,10 +451,11 @@ fn make_chunk(
     }
 }
 
-fn group_fixed_by_task(chunks: &[Chunk]) -> HashMap<String, Vec<&Chunk>> {
-    let mut map: HashMap<String, Vec<&Chunk>> = HashMap::new();
+/// Groups the chunks by `task_id`, keeping their input order inside each group.
+fn group_fixed_by_task(chunks: &[Chunk]) -> HashMap<&str, Vec<&Chunk>> {
+    let mut map: HashMap<&str, Vec<&Chunk>> = HashMap::new();
     for chunk in chunks {
-        map.entry(chunk.task_id.clone()).or_default().push(chunk);
+        map.entry(chunk.task_id.as_str()).or_default().push(chunk);
     }
     map
 }

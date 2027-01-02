@@ -70,7 +70,7 @@ impl ProfilesState {
 #[cfg(test)]
 mod tests {
     use super::{ActiveProfile, ProfilesState};
-    use crate::profiles::registry::ProfilesRegistry;
+    use crate::profiles::registry::{ProfilesRegistry, REGISTRY_VERSION};
 
     #[test]
     fn active_profile_serializes_id_and_name() {
@@ -88,7 +88,7 @@ mod tests {
         let state = ProfilesState::new(
             std::env::temp_dir(),
             ProfilesRegistry {
-                version: 1,
+                version: REGISTRY_VERSION,
                 last_used: None,
                 profiles: vec![],
             },

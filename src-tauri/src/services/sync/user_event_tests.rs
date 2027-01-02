@@ -17,17 +17,31 @@ use crate::error::AppError;
 use crate::scheduler::engine::DefaultScheduler;
 use crate::services::trigger::RescheduleTrigger;
 use crate::test_support::calendar::{MockCalendarSync, UserEventOp};
-use crate::test_support::test_store;
+use crate::test_support::{test_now, test_store};
 use crate::traits::calendar_sync::UserEventPayload;
 use crate::traits::storage::ExternalEventStore;
 
-/// A valid future user-event payload (2h–3h from `now`).
+const TEST_CALENDAR_ID: &str = "cal-a";
+const PROVIDER_ERROR_MSG: &str = "boom";
+const MISSING_EVENT_ID: &str = "missing";
+const BLANK_INPUT: &str = "   ";
+const PAYLOAD_TITLE: &str = "Dinner";
+const MOCK_FIRST_EVENT_ID: &str = "mock-ev-0";
+const SEED_EVENT_ID: &str = "ev-1";
+const SEED_START_HOURS: i64 = 1;
+const SEED_END_HOURS: i64 = 2;
+const PAYLOAD_START_HOURS: i64 = 2;
+const PAYLOAD_END_HOURS: i64 = 3;
+const PAYLOAD_DESCRIPTION: &str = "with friends";
+const SEED_TITLE: &str = "Original";
+const UPDATED_TITLE: &str = "Updated dinner";
+
 fn valid_payload(now: DateTime<Utc>) -> UserEventPayload {
     UserEventPayload {
-        title: "Dinner".to_owned(),
-        description: Some("with friends".to_owned()),
-        start: now + Duration::hours(2),
-        end: now + Duration::hours(3),
+        title: PAYLOAD_TITLE.to_owned(),
+        description: Some(PAYLOAD_DESCRIPTION.to_owned()),
+        start: now + Duration::hours(PAYLOAD_START_HOURS),
+        end: now + Duration::hours(PAYLOAD_END_HOURS),
         all_day: false,
     }
 }
@@ -47,8 +61,8 @@ fn seed_external_event(
         event_id: event_id.to_owned(),
         title: title.to_owned(),
         description: None,
-        start_time: now + Duration::hours(1),
-        end_time: now + Duration::hours(2),
+        start_time: now + Duration::hours(SEED_START_HOURS),
+        end_time: now + Duration::hours(SEED_END_HOURS),
         busy: true,
         declined: false,
         all_day: false,
@@ -77,7 +91,7 @@ fn fresh_rig() -> (
     RescheduleTrigger,
 ) {
     let store = std::sync::Arc::new(test_store());
-    let now = Utc::now();
+    let now = test_now();
     let (sync, scheduler, trigger) = bare_rig(&store);
     (store, now, sync, scheduler, trigger)
 }
@@ -97,7 +111,7 @@ fn create_ok(
         &sync,
         &scheduler,
         &trigger,
-        "cal-a",
+        TEST_CALENDAR_ID,
         payload,
         now,
     )
@@ -107,15 +121,14 @@ fn create_ok(
 
 #[test]
 fn create_user_event_writes_through_mirrors_and_reschedules() {
-    let now = Utc::now();
+    let now = test_now();
     let payload = valid_payload(now);
     let (store, sync, record) = create_ok(now, &payload);
 
-    // Returned record echoes the payload with provider-owned identity.
-    assert_eq!(record.calendar_id, "cal-a");
-    assert_eq!(record.event_id, "mock-ev-0");
-    assert_eq!(record.title, "Dinner");
-    assert_eq!(record.description.as_deref(), Some("with friends"));
+    assert_eq!(record.calendar_id, TEST_CALENDAR_ID);
+    assert_eq!(record.event_id, MOCK_FIRST_EVENT_ID);
+    assert_eq!(record.title, PAYLOAD_TITLE);
+    assert_eq!(record.description.as_deref(), Some(PAYLOAD_DESCRIPTION));
     assert_eq!(record.start_time, payload.start);
     assert_eq!(record.end_time, payload.end);
     assert!(record.busy, "fresh own event is busy");
@@ -129,23 +142,23 @@ fn create_user_event_writes_through_mirrors_and_reschedules() {
     assert_eq!(
         sync.get_recorded_user_event_ops(),
         vec![UserEventOp::Create {
-            calendar_id: "cal-a".to_owned(),
+            calendar_id: TEST_CALENDAR_ID.to_owned(),
             payload,
         }]
     );
 
     assert_eq!(count_rows(&store, "external_events"), 1);
     let mirrored = store
-        .get_external_event("cal-a", "mock-ev-0")
+        .get_external_event(TEST_CALENDAR_ID, MOCK_FIRST_EVENT_ID)
         .expect("get")
         .expect("mirror row exists");
     assert_eq!(mirrored.id, record.id);
-    assert_eq!(mirrored.title, "Dinner");
+    assert_eq!(mirrored.title, PAYLOAD_TITLE);
 }
 
 #[test]
 fn create_user_event_all_day_mirrors_all_day_flag() {
-    let now = Utc::now();
+    let now = test_now();
     let payload = UserEventPayload {
         all_day: true,
         ..valid_payload(now)
@@ -157,7 +170,7 @@ fn create_user_event_all_day_mirrors_all_day_flag() {
         "an all-day payload mirrors as all_day = true"
     );
     let mirrored = store
-        .get_external_event("cal-a", "mock-ev-0")
+        .get_external_event(TEST_CALENDAR_ID, MOCK_FIRST_EVENT_ID)
         .expect("get")
         .expect("mirror row exists");
     assert!(mirrored.all_day, "the mirror row persists the all_day flag");
@@ -166,8 +179,9 @@ fn create_user_event_all_day_mirrors_all_day_flag() {
 #[test]
 fn create_user_event_provider_error_leaves_no_mirror_row() {
     let store = std::sync::Arc::new(test_store());
-    let now = Utc::now();
-    let sync = MockCalendarSync::new(true, HashMap::new()).with_user_event_error("boom");
+    let now = test_now();
+    let sync =
+        MockCalendarSync::new(true, HashMap::new()).with_user_event_error(PROVIDER_ERROR_MSG);
     let scheduler = DefaultScheduler;
     let trigger = make_trigger(&store);
 
@@ -176,7 +190,7 @@ fn create_user_event_provider_error_leaves_no_mirror_row() {
         &sync,
         &scheduler,
         &trigger,
-        "cal-a",
+        TEST_CALENDAR_ID,
         &valid_payload(now),
         now,
     )
@@ -206,23 +220,25 @@ fn create_user_event_rejects_invalid_input(bad: BadInput) {
     let (store, now, sync, scheduler, trigger) = fresh_rig();
 
     let (calendar_id, payload) = match bad {
-        BadInput::BlankCalendar => ("   ", valid_payload(now)),
+        BadInput::BlankCalendar => (BLANK_INPUT, valid_payload(now)),
         BadInput::BlankTitle => (
-            "cal-a",
+            TEST_CALENDAR_ID,
             UserEventPayload {
-                title: "   ".to_owned(),
+                title: BLANK_INPUT.to_owned(),
                 ..valid_payload(now)
             },
         ),
-        // start == end is a zero-length event: start is not strictly before end.
-        BadInput::NonPositiveDuration => (
-            "cal-a",
-            UserEventPayload {
-                start: now + Duration::hours(3),
-                end: now + Duration::hours(3),
-                ..valid_payload(now)
-            },
-        ),
+        BadInput::NonPositiveDuration => {
+            let instant = now + Duration::hours(PAYLOAD_END_HOURS);
+            (
+                TEST_CALENDAR_ID,
+                UserEventPayload {
+                    start: instant,
+                    end: instant,
+                    ..valid_payload(now)
+                },
+            )
+        }
     };
 
     let err = create_user_event(
@@ -246,12 +262,18 @@ fn create_user_event_rejects_invalid_input(bad: BadInput) {
 #[test]
 fn update_user_event_writes_through_remirrors_preserving_row_id() {
     let store = std::sync::Arc::new(test_store());
-    let now = Utc::now();
-    let seed_id = seed_external_event(store.as_ref(), "cal-a", "ev-1", "Original", now);
+    let now = test_now();
+    let seed_id = seed_external_event(
+        store.as_ref(),
+        TEST_CALENDAR_ID,
+        SEED_EVENT_ID,
+        SEED_TITLE,
+        now,
+    );
 
     let (sync, scheduler, trigger) = bare_rig(&store);
     let payload = UserEventPayload {
-        title: "Updated dinner".to_owned(),
+        title: UPDATED_TITLE.to_owned(),
         ..valid_payload(now)
     };
 
@@ -260,15 +282,15 @@ fn update_user_event_writes_through_remirrors_preserving_row_id() {
         &sync,
         &scheduler,
         &trigger,
-        "cal-a",
-        "ev-1",
+        TEST_CALENDAR_ID,
+        SEED_EVENT_ID,
         &payload,
         now,
     )
     .expect("update ok");
 
-    assert_eq!(record.title, "Updated dinner");
-    assert_eq!(record.event_id, "ev-1");
+    assert_eq!(record.title, UPDATED_TITLE);
+    assert_eq!(record.event_id, SEED_EVENT_ID);
     assert_eq!(
         record.id, seed_id,
         "returned record echoes the persisted row id, not a throwaway surrogate"
@@ -277,18 +299,18 @@ fn update_user_event_writes_through_remirrors_preserving_row_id() {
     assert_eq!(
         sync.get_recorded_user_event_ops(),
         vec![UserEventOp::Update {
-            calendar_id: "cal-a".to_owned(),
-            event_id: "ev-1".to_owned(),
+            calendar_id: TEST_CALENDAR_ID.to_owned(),
+            event_id: SEED_EVENT_ID.to_owned(),
             payload,
         }]
     );
 
     let back = store
-        .get_external_event("cal-a", "ev-1")
+        .get_external_event(TEST_CALENDAR_ID, SEED_EVENT_ID)
         .expect("get")
         .expect("still mirrored");
     assert_eq!(back.id, seed_id, "row id preserved across update");
-    assert_eq!(back.title, "Updated dinner");
+    assert_eq!(back.title, UPDATED_TITLE);
     assert_eq!(count_rows(&store, "external_events"), 1);
 }
 
@@ -301,8 +323,8 @@ fn update_user_event_unmirrored_is_not_found_and_skips_provider() {
         &sync,
         &scheduler,
         &trigger,
-        "cal-a",
-        "missing",
+        TEST_CALENDAR_ID,
+        MISSING_EVENT_ID,
         &valid_payload(now),
         now,
     )
@@ -320,9 +342,16 @@ fn update_user_event_unmirrored_is_not_found_and_skips_provider() {
 #[test]
 fn update_user_event_provider_error_leaves_mirror_unchanged() {
     let store = std::sync::Arc::new(test_store());
-    let now = Utc::now();
-    seed_external_event(store.as_ref(), "cal-a", "ev-1", "Original", now);
-    let sync = MockCalendarSync::new(true, HashMap::new()).with_user_event_error("boom");
+    let now = test_now();
+    seed_external_event(
+        store.as_ref(),
+        TEST_CALENDAR_ID,
+        SEED_EVENT_ID,
+        SEED_TITLE,
+        now,
+    );
+    let sync =
+        MockCalendarSync::new(true, HashMap::new()).with_user_event_error(PROVIDER_ERROR_MSG);
     let scheduler = DefaultScheduler;
     let trigger = make_trigger(&store);
 
@@ -331,8 +360,8 @@ fn update_user_event_provider_error_leaves_mirror_unchanged() {
         &sync,
         &scheduler,
         &trigger,
-        "cal-a",
-        "ev-1",
+        TEST_CALENDAR_ID,
+        SEED_EVENT_ID,
         &UserEventPayload {
             title: "Should not persist".to_owned(),
             ..valid_payload(now)
@@ -343,17 +372,23 @@ fn update_user_event_provider_error_leaves_mirror_unchanged() {
     assert!(matches!(err, AppError::CalendarSync(_)), "got: {err:?}");
 
     let back = store
-        .get_external_event("cal-a", "ev-1")
+        .get_external_event(TEST_CALENDAR_ID, SEED_EVENT_ID)
         .expect("get")
         .expect("row still present");
-    assert_eq!(back.title, "Original", "mirror unchanged on provider error");
+    assert_eq!(back.title, SEED_TITLE, "mirror unchanged on provider error");
 }
 
 #[test]
 fn delete_user_event_writes_through_and_removes_mirror() {
     let store = std::sync::Arc::new(test_store());
-    let now = Utc::now();
-    seed_external_event(store.as_ref(), "cal-a", "ev-1", "Doomed", now);
+    let now = test_now();
+    seed_external_event(
+        store.as_ref(),
+        TEST_CALENDAR_ID,
+        SEED_EVENT_ID,
+        "Doomed",
+        now,
+    );
     let (sync, scheduler, trigger) = bare_rig(&store);
 
     delete_user_event(
@@ -361,15 +396,15 @@ fn delete_user_event_writes_through_and_removes_mirror() {
         &sync,
         &scheduler,
         &trigger,
-        "cal-a",
-        "ev-1",
+        TEST_CALENDAR_ID,
+        SEED_EVENT_ID,
         now,
     )
     .expect("delete ok");
 
     assert!(
         store
-            .get_external_event("cal-a", "ev-1")
+            .get_external_event(TEST_CALENDAR_ID, SEED_EVENT_ID)
             .expect("get")
             .is_none(),
         "mirror row removed"
@@ -377,8 +412,8 @@ fn delete_user_event_writes_through_and_removes_mirror() {
     assert_eq!(
         sync.get_recorded_user_event_ops(),
         vec![UserEventOp::Delete {
-            calendar_id: "cal-a".to_owned(),
-            event_id: "ev-1".to_owned(),
+            calendar_id: TEST_CALENDAR_ID.to_owned(),
+            event_id: SEED_EVENT_ID.to_owned(),
         }]
     );
 }
@@ -392,8 +427,8 @@ fn delete_user_event_unmirrored_is_not_found_and_skips_provider() {
         &sync,
         &scheduler,
         &trigger,
-        "cal-a",
-        "missing",
+        TEST_CALENDAR_ID,
+        MISSING_EVENT_ID,
         now,
     )
     .unwrap_err();
@@ -404,9 +439,16 @@ fn delete_user_event_unmirrored_is_not_found_and_skips_provider() {
 #[test]
 fn delete_user_event_provider_error_keeps_mirror_row() {
     let store = std::sync::Arc::new(test_store());
-    let now = Utc::now();
-    seed_external_event(store.as_ref(), "cal-a", "ev-1", "Survivor", now);
-    let sync = MockCalendarSync::new(true, HashMap::new()).with_user_event_error("boom");
+    let now = test_now();
+    seed_external_event(
+        store.as_ref(),
+        TEST_CALENDAR_ID,
+        SEED_EVENT_ID,
+        "Survivor",
+        now,
+    );
+    let sync =
+        MockCalendarSync::new(true, HashMap::new()).with_user_event_error(PROVIDER_ERROR_MSG);
     let scheduler = DefaultScheduler;
     let trigger = make_trigger(&store);
 
@@ -415,15 +457,15 @@ fn delete_user_event_provider_error_keeps_mirror_row() {
         &sync,
         &scheduler,
         &trigger,
-        "cal-a",
-        "ev-1",
+        TEST_CALENDAR_ID,
+        SEED_EVENT_ID,
         now,
     )
     .unwrap_err();
     assert!(matches!(err, AppError::CalendarSync(_)), "got: {err:?}");
     assert!(
         store
-            .get_external_event("cal-a", "ev-1")
+            .get_external_event(TEST_CALENDAR_ID, SEED_EVENT_ID)
             .expect("get")
             .is_some(),
         "mirror row must survive a failed provider delete"
@@ -439,8 +481,8 @@ fn update_and_delete_reject_blank_event_id() {
         &sync,
         &scheduler,
         &trigger,
-        "cal-a",
-        "   ",
+        TEST_CALENDAR_ID,
+        BLANK_INPUT,
         &valid_payload(now),
         now,
     )
@@ -455,8 +497,8 @@ fn update_and_delete_reject_blank_event_id() {
         &sync,
         &scheduler,
         &trigger,
-        "cal-a",
-        "   ",
+        TEST_CALENDAR_ID,
+        BLANK_INPUT,
         now,
     )
     .unwrap_err();

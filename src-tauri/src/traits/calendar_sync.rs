@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 
+/// `extendedProperties.private` key that marks an app-owned event.
+pub(crate) const CHUNK_MARKER_KEY: &str = "apreswork_chunk_id";
+
 /// An event read from the dedicated app calendar (with etag for three-way merge).
 /// See [`CalendarSync::list_app_calendar_events`] for the marker filter.
 #[derive(Debug, Clone, PartialEq)]

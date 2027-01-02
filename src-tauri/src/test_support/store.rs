@@ -16,6 +16,10 @@ use crate::scheduler::engine::DefaultScheduler;
 use crate::services::trigger::{DefaultExecutor, RescheduleTrigger};
 use crate::traits::storage::{ConfigStore, ScheduleStore};
 
+const DEFAULT_TEST_PLANNING_HORIZON_DAYS: i64 = 30;
+const DEFAULT_TEST_MAX_CONTINUOUS_MINUTES: i64 = 120;
+const DEFAULT_TEST_MIN_BREAK_MINUTES: i64 = 5;
+
 #[must_use]
 pub(crate) fn test_store() -> SqliteStore {
     SqliteStore::new_in_memory()
@@ -36,10 +40,10 @@ pub(crate) fn test_store_with_config(config: AppConfig) -> SqliteStore {
 #[must_use]
 pub(crate) fn default_config() -> AppConfig {
     AppConfig {
-        planning_horizon_days: 30,
+        planning_horizon_days: DEFAULT_TEST_PLANNING_HORIZON_DAYS,
         timezone: "UTC".to_owned(),
-        max_continuous_minutes: 120,
-        min_break_minutes: 5,
+        max_continuous_minutes: DEFAULT_TEST_MAX_CONTINUOUS_MINUTES,
+        min_break_minutes: DEFAULT_TEST_MIN_BREAK_MINUTES,
         last_reschedule: None,
         last_mutation: None,
         last_sync: None,

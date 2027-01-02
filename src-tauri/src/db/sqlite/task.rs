@@ -5,17 +5,18 @@
 //! and thin trait impls for both [`SqliteStore`] (mutex-guarded) and
 //! [`TxStore`] (in-transaction).
 
+use serde::de::value::{Error as DeError, StrDeserializer};
+use serde::Deserialize as _;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 
-use chrono::{DateTime, Utc};
+use rusqlite::types::ToSql;
 use rusqlite::Connection;
 
 use super::{
-    format_optional_datetime, parse_datetime, parse_optional_datetime, priority_from_i64,
-    priority_to_i64, SqliteStore, TxStore,
+    format_datetime, format_optional_datetime, optional_datetime, parse_datetime,
+    priority_from_i64, priority_to_i64, SqliteStore, TxStore, NO_DATETIME,
 };
-use crate::domain::enums::{Priority, TaskStatus};
+use crate::domain::enums::TaskStatus;
 use crate::domain::inputs::{LabelCount, TaskFilter};
 use crate::domain::models::Task;
 use crate::error::AppError;
@@ -35,93 +36,89 @@ pub(super) const fn status_to_str(s: TaskStatus) -> &'static str {
 /// Parses the lowercase serde name of a status, as `status_to_str` writes it, into a `TaskStatus`.
 /// Text that is not a status name gives `AppError::Database`.
 pub(super) fn status_from_str(s: &str) -> Result<TaskStatus, AppError> {
-    match s {
-        "backlog" => Ok(TaskStatus::Backlog),
-        "pending" => Ok(TaskStatus::Pending),
-        "scheduled" => Ok(TaskStatus::Scheduled),
-        "completed" => Ok(TaskStatus::Completed),
-        "cancelled" => Ok(TaskStatus::Cancelled),
-        other => Err(AppError::Database(format!("unknown task status: {other}"))),
-    }
+    // The derived `Deserialize` knows every variant.
+    TaskStatus::deserialize(StrDeserializer::<DeError>::new(s))
+        .map_err(|_| AppError::Database(format!("unknown task status: {s}")))
 }
 
-/// Build a [`Task`] from a row of the `tasks` table (17 columns in SELECT order).
-fn row_to_task(row: &rusqlite::Row<'_>) -> Result<Task, rusqlite::Error> {
-    Ok(Task {
-        id: row.get(0)?,
-        title: row.get(1)?,
-        description: row.get(2)?,
-        duration_minutes: row.get(3)?,
-        time_logged_minutes: row.get(4)?,
-        // Priority/status will be fixed up by the caller after conversion.
-        // Store raw values to be converted outside the rusqlite closure.
-        priority: Priority::Medium,
-        status: TaskStatus::Pending,
-        start_date: None,
-        deadline: None,
-        schedule_id: row.get(9)?,
-        min_chunk_minutes: row.get(10)?,
-        no_split: row.get(11)?,
-        recurring_template_id: row.get(12)?,
-        expire_at: None,
-        is_pinned: row.get(16)?,
-        labels: Vec::new(), // populated separately
-        created_at: DateTime::<Utc>::from(std::time::UNIX_EPOCH),
-        updated_at: DateTime::<Utc>::from(std::time::UNIX_EPOCH),
-    })
+/// Gives `count` placeholders `?1, ?2, ...` joined by `, `. Zero gives an empty string.
+fn numbered_placeholders(count: usize) -> String {
+    let placeholders: Vec<String> = (1..=count).map(|i| format!("?{i}")).collect();
+    placeholders.join(", ")
 }
 
-/// Raw DB column values for fields that need conversion (priority, status, datetimes).
-type RawTaskFields = (
-    i64,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    String,
-    String,
+/// The `SELECT` of every `tasks` column, with no `WHERE` clause; callers append the filter.
+fn select_tasks_sql() -> String {
+    format!("SELECT {} FROM tasks", TASK_COLS.join(", "))
+}
+
+/// Declares [`TaskRow`], its reader and `TASK_COLS` from one field list.
+macro_rules! task_row {
+    ($($field:ident: $ty:ty),+ $(,)?) => {
+        /// The order of the columns is the `?N` order of every task write.
+        const TASK_COLS: &[&str] = &[$(stringify!($field)),+];
+
+        /// A `tasks` row before the conversions that fail with [`AppError`],
+        /// which cannot escape the rusqlite row closure.
+        struct TaskRow {
+            $($field: $ty,)+
+        }
+
+        impl TaskRow {
+            fn read(row: &rusqlite::Row<'_>) -> Result<Self, rusqlite::Error> {
+                Ok(Self {
+                    $($field: row.get(stringify!($field))?,)+
+                })
+            }
+        }
+    };
+}
+
+task_row!(
+    id: String,
+    title: String,
+    description: Option<String>,
+    duration_minutes: i64,
+    time_logged_minutes: i64,
+    priority: i64,
+    status: String,
+    start_date: Option<String>,
+    deadline: Option<String>,
+    schedule_id: String,
+    min_chunk_minutes: i64,
+    no_split: bool,
+    recurring_template_id: Option<String>,
+    expire_at: Option<String>,
+    created_at: String,
+    updated_at: String,
+    is_pinned: bool,
 );
 
-/// Read raw string/int columns that need conversion outside the rusqlite closure.
-fn row_to_raw_fields(row: &rusqlite::Row<'_>) -> Result<RawTaskFields, rusqlite::Error> {
-    Ok((
-        row.get(5)?,  // priority
-        row.get(6)?,  // status
-        row.get(7)?,  // start_date
-        row.get(8)?,  // deadline
-        row.get(13)?, // expire_at
-        row.get(14)?, // created_at
-        row.get(15)?, // updated_at
-    ))
-}
-
-fn parse_opt_dt(s: Option<&str>) -> Result<Option<DateTime<Utc>>, AppError> {
-    match s {
-        Some(s) => parse_optional_datetime(s),
-        None => Ok(None),
+impl TaskRow {
+    /// Converts the row to a `Task` with `labels`. A status, priority or datetime column that
+    /// does not parse gives `AppError::Database`.
+    fn into_task(self, labels: Vec<String>) -> Result<Task, AppError> {
+        Ok(Task {
+            id: self.id,
+            title: self.title,
+            description: self.description,
+            duration_minutes: self.duration_minutes,
+            time_logged_minutes: self.time_logged_minutes,
+            priority: priority_from_i64(self.priority)?,
+            status: status_from_str(&self.status)?,
+            start_date: optional_datetime(self.start_date.as_deref(), "start_date")?,
+            deadline: optional_datetime(self.deadline.as_deref(), "deadline")?,
+            schedule_id: self.schedule_id,
+            min_chunk_minutes: self.min_chunk_minutes,
+            no_split: self.no_split,
+            recurring_template_id: self.recurring_template_id,
+            expire_at: optional_datetime(self.expire_at.as_deref(), "expire_at")?,
+            is_pinned: self.is_pinned,
+            labels,
+            created_at: parse_datetime(&self.created_at, "created_at")?,
+            updated_at: parse_datetime(&self.updated_at, "updated_at")?,
+        })
     }
-}
-
-/// Finalize a [`Task`] by converting raw DB values for priority, status, and datetimes.
-#[allow(clippy::too_many_arguments)] // 1:1 with raw DB columns; grouping would add indirection
-fn finalize_task(
-    mut task: Task,
-    priority_i64: i64,
-    status_str: &str,
-    start_date_str: Option<&str>,
-    deadline_str: Option<&str>,
-    expire_at_str: Option<&str>,
-    created_at_str: &str,
-    updated_at_str: &str,
-) -> Result<Task, AppError> {
-    task.priority = priority_from_i64(priority_i64)?;
-    task.status = status_from_str(status_str)?;
-    task.start_date = parse_opt_dt(start_date_str)?;
-    task.deadline = parse_opt_dt(deadline_str)?;
-    task.expire_at = parse_opt_dt(expire_at_str)?;
-    task.created_at = parse_datetime(created_at_str, "created_at")?;
-    task.updated_at = parse_datetime(updated_at_str, "updated_at")?;
-    Ok(task)
 }
 
 /// Tasks with no labels are absent from the returned map.
@@ -137,16 +134,12 @@ pub(super) fn fetch_labels_for_tasks(
         return Ok(HashMap::new());
     }
 
-    let placeholders: Vec<String> = (1..=task_ids.len()).map(|i| format!("?{i}")).collect();
     let sql = format!(
         "SELECT task_id, label FROM task_labels WHERE task_id IN ({})",
-        placeholders.join(", ")
+        numbered_placeholders(task_ids.len())
     );
     let mut stmt = conn.prepare(&sql)?;
-    let param_refs: Vec<&dyn rusqlite::types::ToSql> = task_ids
-        .iter()
-        .map(|id| id as &dyn rusqlite::types::ToSql)
-        .collect();
+    let param_refs: Vec<&dyn ToSql> = task_ids.iter().map(|id| id as &dyn ToSql).collect();
     let rows = stmt.query_map(param_refs.as_slice(), |row| {
         let task_id: String = row.get(0)?;
         let label: String = row.get(1)?;
@@ -180,8 +173,8 @@ fn execute_task_write(stmt: &mut rusqlite::Statement<'_>, task: &Task) -> Result
         task.no_split,
         task.recurring_template_id,
         format_optional_datetime(task.expire_at.as_ref()),
-        task.created_at.to_rfc3339(),
-        task.updated_at.to_rfc3339(),
+        format_datetime(&task.created_at),
+        format_datetime(&task.updated_at),
         task.is_pinned,
     ])?;
     Ok(())
@@ -205,50 +198,29 @@ fn collect_tasks(
     stmt: &mut rusqlite::Statement<'_>,
     params: impl rusqlite::Params,
 ) -> Result<Vec<Task>, AppError> {
-    let rows = stmt.query_map(params, |row| {
-        let task = row_to_task(row)?;
-        let raw = row_to_raw_fields(row)?;
-        Ok((task, raw))
-    })?;
-
-    let mut tasks = Vec::new();
-    for row in rows {
-        let (task, (pri, status, start, deadline, expire, created, updated)) = row?;
-        let task = finalize_task(
-            task,
-            pri,
-            &status,
-            start.as_deref(),
-            deadline.as_deref(),
-            expire.as_deref(),
-            &created,
-            &updated,
-        )?;
-        tasks.push(task);
-    }
-    // One batch query for all task labels instead of N per-row fetches.
-    let task_ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
-    let labels_map = fetch_labels_for_tasks(conn, &task_ids)?;
-    for task in &mut tasks {
-        task.labels = labels_map.get(&task.id).cloned().unwrap_or_default();
-    }
-    Ok(tasks)
+    let rows = stmt
+        .query_map(params, TaskRow::read)?
+        .collect::<Result<Vec<_>, _>>()?;
+    let task_ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+    let mut labels_map = fetch_labels_for_tasks(conn, &task_ids)?;
+    rows.into_iter()
+        .map(|row| {
+            let labels = labels_map.remove(&row.id).unwrap_or_default();
+            row.into_task(labels)
+        })
+        .collect()
 }
 
-const TASK_SELECT_COLS: &str = "id, title, description, duration_minutes, time_logged_minutes, \
-     priority, status, start_date, deadline, schedule_id, \
-     min_chunk_minutes, no_split, recurring_template_id, \
-     expire_at, created_at, updated_at, is_pinned";
-
+/// Writes the row and the labels of `task` on `conn`, with no transaction of its own.
+/// `SqliteStore` wraps the call in `in_tx`, and `TxStore` uses the caller's transaction.
+/// Propagates SQL errors from the prepare, and the errors of `execute_task_write` and
+/// `insert_task_labels`.
 fn create_task(conn: &Connection, task: &Task) -> Result<(), AppError> {
-    let mut stmt = conn.prepare(
-        "INSERT INTO tasks (\
-            id, title, description, duration_minutes, time_logged_minutes, \
-            priority, status, start_date, deadline, schedule_id, \
-            min_chunk_minutes, no_split, recurring_template_id, \
-            expire_at, created_at, updated_at, is_pinned\
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "INSERT INTO tasks ({}) VALUES ({})",
+        TASK_COLS.join(", "),
+        numbered_placeholders(TASK_COLS.len())
+    ))?;
     execute_task_write(&mut stmt, task)?;
     insert_task_labels(conn, task)
 }
@@ -256,7 +228,7 @@ fn create_task(conn: &Connection, task: &Task) -> Result<(), AppError> {
 /// Returns the task with `id`, or `None` when no row has that id.
 /// Propagates SQL errors from the prepare, and the errors of `collect_tasks`.
 fn get_task(conn: &Connection, id: &str) -> Result<Option<Task>, AppError> {
-    let sql = format!("SELECT {TASK_SELECT_COLS} FROM tasks WHERE id = ?1");
+    let sql = format!("{} WHERE id = ?1", select_tasks_sql());
     let mut stmt = conn.prepare(&sql)?;
     Ok(collect_tasks(conn, &mut stmt, rusqlite::params![id])?
         .into_iter()
@@ -267,15 +239,17 @@ fn get_task(conn: &Connection, id: &str) -> Result<Option<Task>, AppError> {
 /// `task.labels`. An `id` with no row updates no row, and `task.labels` that are not empty then give
 /// `Err` from the foreign key of `task_labels`. A SQL error from any write gives `Err`.
 fn update_task(conn: &Connection, task: &Task) -> Result<(), AppError> {
-    let mut stmt = conn.prepare(
-        "UPDATE tasks SET \
-            title = ?2, description = ?3, duration_minutes = ?4, \
-            time_logged_minutes = ?5, priority = ?6, status = ?7, \
-            start_date = ?8, deadline = ?9, schedule_id = ?10, \
-            min_chunk_minutes = ?11, no_split = ?12, recurring_template_id = ?13, \
-            expire_at = ?14, created_at = ?15, updated_at = ?16, is_pinned = ?17 \
-        WHERE id = ?1",
-    )?;
+    // `id` is the first column and binds `?1` in the `WHERE` clause.
+    let assignments: Vec<String> = TASK_COLS
+        .iter()
+        .zip(1..)
+        .skip(1)
+        .map(|(column, index): (_, usize)| format!("{column} = ?{index}"))
+        .collect();
+    let mut stmt = conn.prepare(&format!(
+        "UPDATE tasks SET {} WHERE id = ?1",
+        assignments.join(", ")
+    ))?;
     execute_task_write(&mut stmt, task)?;
 
     conn.execute(
@@ -290,145 +264,136 @@ fn delete_task(conn: &Connection, id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Append SQL params and return the matching `?N` placeholder strings.
-fn push_in_params<T: rusqlite::types::ToSql + 'static>(
-    param_idx: &mut usize,
-    params: &mut Vec<Box<dyn rusqlite::types::ToSql>>,
-    values: impl IntoIterator<Item = T>,
-) -> Vec<String> {
-    values
-        .into_iter()
-        .map(|v| {
-            *param_idx += 1;
-            params.push(Box::new(v));
-            format!("?{param_idx}")
-        })
-        .collect()
+/// The `AND` clauses of a task query and the values they bind.
+struct Filters {
+    sql: String,
+    params: Vec<Box<dyn ToSql>>,
 }
 
-#[allow(clippy::too_many_lines)] // filter-building logic is sequential, splitting would obscure flow
+impl Filters {
+    /// Stores `value` as the next parameter and gives its `?N` placeholder.
+    fn bind(&mut self, value: impl ToSql + 'static) -> String {
+        self.params.push(Box::new(value));
+        format!("?{}", self.params.len())
+    }
+
+    fn bind_list<T: ToSql + 'static>(&mut self, values: impl IntoIterator<Item = T>) -> String {
+        let placeholders: Vec<String> = values.into_iter().map(|v| self.bind(v)).collect();
+        placeholders.join(", ")
+    }
+
+    /// Appends the term `column IN (…)` and stores each value as a parameter. `column` is raw
+    /// SQL: never pass user input. An empty `values` gives `IN ()`, which matches no row.
+    fn and_in<T: ToSql + 'static>(&mut self, column: &str, values: impl IntoIterator<Item = T>) {
+        let list = self.bind_list(values);
+        self.and(&format!("{column} IN ({list})"));
+    }
+
+    /// Appends `clause` as an `AND` term to the query. The clause is raw SQL: never pass user
+    /// text, and bind values with `Filters::bind`.
+    fn and(&mut self, clause: &str) {
+        self.sql.push_str(" AND ");
+        self.sql.push_str(clause);
+    }
+}
+
+/// Adds the label conditions of `filter` to `filters`. `labels` keeps only tasks that have every
+/// listed label, and an empty label list adds no condition.
+/// `excluded_labels` drops each task that has one of those labels. `unlabeled: Some(true)` keeps only
+/// tasks with no label, and `Some(false)` keeps only tasks with a label.
+fn add_label_filters(filters: &mut Filters, filter: &TaskFilter) {
+    if let Some(labels) = filter.labels.as_ref().filter(|l| !l.is_empty()) {
+        // Dedup first so repeated labels cannot inflate the required count.
+        let distinct: HashSet<&String> = labels.iter().collect();
+        let list = filters.bind_list(distinct.iter().map(|l| (*l).clone()));
+        // Label lists are tiny. On overflow, the filter matches no task.
+        let count = filters.bind(i64::try_from(distinct.len()).unwrap_or(i64::MAX));
+        filters.and(&format!(
+            "(SELECT COUNT(DISTINCT label) FROM task_labels \
+             WHERE task_labels.task_id = tasks.id AND label IN ({list})) = {count}"
+        ));
+    }
+
+    if let Some(excluded) = filter.excluded_labels.as_ref().filter(|l| !l.is_empty()) {
+        // IN handles duplicates naturally, so no dedup is needed here.
+        let list = filters.bind_list(excluded.iter().cloned());
+        filters.and(&format!(
+            "NOT EXISTS (SELECT 1 FROM task_labels \
+             WHERE task_labels.task_id = tasks.id AND label IN ({list}))"
+        ));
+    }
+
+    if let Some(unlabeled) = filter.unlabeled {
+        let negation = if unlabeled { "NOT " } else { "" };
+        filters.and(&format!(
+            "{negation}EXISTS (SELECT 1 FROM task_labels WHERE task_labels.task_id = tasks.id)"
+        ));
+    }
+}
+
+/// Returns the tasks that match every set field of `filter`. `search_text` keeps the tasks whose
+/// title or description contains it. An empty list or an unset field adds no condition.
+/// Propagates SQL errors from the prepare, and the errors of `collect_tasks`.
 fn list_tasks(conn: &Connection, filter: &TaskFilter) -> Result<Vec<Task>, AppError> {
-    let mut sql = format!("SELECT {TASK_SELECT_COLS} FROM tasks WHERE 1=1");
-    let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-    let mut param_idx: usize = 0;
+    let mut filters = Filters {
+        sql: format!("{} WHERE 1=1", select_tasks_sql()),
+        params: Vec::new(),
+    };
 
-    if let Some(ref statuses) = filter.statuses {
-        if !statuses.is_empty() {
-            let placeholders = push_in_params(
-                &mut param_idx,
-                &mut params,
-                statuses.iter().map(|s| status_to_str(*s)),
-            );
-            // SAFETY: write! to a String is infallible.
-            let _ = write!(sql, " AND status IN ({})", placeholders.join(", "));
-        }
+    if let Some(statuses) = filter.statuses.as_ref().filter(|s| !s.is_empty()) {
+        filters.and_in("status", statuses.iter().map(|s| status_to_str(*s)));
     }
 
-    if let Some(ref labels) = filter.labels {
-        if !labels.is_empty() {
-            // Match-all (AND): the task must carry every listed label. Dedup
-            // first so repeated labels cannot inflate the required count.
-            let distinct: HashSet<&String> = labels.iter().collect();
-            let placeholders = push_in_params(
-                &mut param_idx,
-                &mut params,
-                distinct.iter().map(|l| (*l).clone()),
-            );
-            param_idx += 1;
-            let count_idx = param_idx;
-            // Label lists are tiny; saturate instead of failing on overflow.
-            params.push(Box::new(i64::try_from(distinct.len()).unwrap_or(i64::MAX)));
-            // SAFETY: write! to a String is infallible.
-            let _ = write!(
-                sql,
-                " AND (SELECT COUNT(DISTINCT label) FROM task_labels \
-                 WHERE task_labels.task_id = tasks.id AND label IN ({})) = ?{count_idx}",
-                placeholders.join(", ")
-            );
-        }
-    }
-
-    if let Some(ref excluded) = filter.excluded_labels {
-        if !excluded.is_empty() {
-            // Match-none: drop the task if it carries ANY listed label.
-            // IN handles duplicates naturally, so no dedup is needed here.
-            let placeholders =
-                push_in_params(&mut param_idx, &mut params, excluded.iter().cloned());
-            // SAFETY: write! to a String is infallible.
-            let _ = write!(
-                sql,
-                " AND NOT EXISTS (SELECT 1 FROM task_labels \
-                 WHERE task_labels.task_id = tasks.id AND label IN ({}))",
-                placeholders.join(", ")
-            );
-        }
-    }
-
-    match filter.unlabeled {
-        Some(true) => sql.push_str(
-            " AND NOT EXISTS (SELECT 1 FROM task_labels WHERE task_labels.task_id = tasks.id)",
-        ),
-        Some(false) => sql.push_str(
-            " AND EXISTS (SELECT 1 FROM task_labels WHERE task_labels.task_id = tasks.id)",
-        ),
-        None => {}
-    }
+    add_label_filters(&mut filters, filter);
 
     if let Some(ref text) = filter.search_text {
-        let pattern = format!("%{text}%");
-        param_idx += 1;
-        let pattern_idx = param_idx;
-        params.push(Box::new(pattern));
-        // SAFETY: write! to a String is infallible.
-        // SQLite ?N parameters may appear multiple times; same value bound to both columns.
-        let _ = write!(
-            sql,
-            " AND (title LIKE ?{pattern_idx} OR description LIKE ?{pattern_idx})"
-        );
+        // `LIKE` wildcards in user text must match only themselves.
+        let literal = text
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = filters.bind(format!("%{literal}%"));
+        // SQLite ?N parameters may appear multiple times.
+        filters.and(&format!(
+            "(title LIKE {pattern} ESCAPE '\\' \
+             OR description LIKE {pattern} ESCAPE '\\')"
+        ));
     }
 
-    if let Some(ref priorities) = filter.priorities {
-        if !priorities.is_empty() {
-            let placeholders = push_in_params(
-                &mut param_idx,
-                &mut params,
-                priorities.iter().map(|p| priority_to_i64(*p)),
-            );
-            // SAFETY: write! to a String is infallible.
-            let _ = write!(sql, " AND priority IN ({})", placeholders.join(", "));
+    if let Some(priorities) = filter.priorities.as_ref().filter(|p| !p.is_empty()) {
+        filters.and_in("priority", priorities.iter().map(|p| priority_to_i64(*p)));
+    }
+
+    // A missing deadline is stored as `NO_DATETIME`, which sorts before every timestamp and would
+    // match `deadline <`.
+    if filter.deadline_before.is_some() {
+        filters.and(&format!("deadline <> '{NO_DATETIME}'"));
+    }
+
+    let comparisons = [
+        (
+            "deadline <",
+            filter.deadline_before.map(|d| format_datetime(&d)),
+        ),
+        (
+            "deadline >",
+            filter.deadline_after.map(|d| format_datetime(&d)),
+        ),
+        ("schedule_id =", filter.schedule_id.clone()),
+        (
+            "recurring_template_id =",
+            filter.recurring_template_id.clone(),
+        ),
+    ];
+    for (comparison, value) in comparisons {
+        if let Some(value) = value {
+            let placeholder = filters.bind(value);
+            filters.and(&format!("{comparison} {placeholder}"));
         }
     }
 
-    if let Some(ref deadline_before) = filter.deadline_before {
-        param_idx += 1;
-        params.push(Box::new(deadline_before.to_rfc3339()));
-        // SAFETY: write! to a String is infallible.
-        let _ = write!(sql, " AND deadline < ?{param_idx}");
-    }
-
-    if let Some(ref deadline_after) = filter.deadline_after {
-        param_idx += 1;
-        params.push(Box::new(deadline_after.to_rfc3339()));
-        // SAFETY: write! to a String is infallible.
-        let _ = write!(sql, " AND deadline > ?{param_idx}");
-    }
-
-    if let Some(ref schedule_id) = filter.schedule_id {
-        param_idx += 1;
-        params.push(Box::new(schedule_id.clone()));
-        // SAFETY: write! to a String is infallible.
-        let _ = write!(sql, " AND schedule_id = ?{param_idx}");
-    }
-
-    if let Some(ref recurring_template_id) = filter.recurring_template_id {
-        param_idx += 1;
-        params.push(Box::new(recurring_template_id.clone()));
-        // SAFETY: write! to a String is infallible.
-        let _ = write!(sql, " AND recurring_template_id = ?{param_idx}");
-    }
-
-    let param_refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(AsRef::as_ref).collect();
-    let mut stmt = conn.prepare(&sql)?;
+    let param_refs: Vec<&dyn ToSql> = filters.params.iter().map(AsRef::as_ref).collect();
+    let mut stmt = conn.prepare(&filters.sql)?;
     collect_tasks(conn, &mut stmt, param_refs.as_slice())
 }
 
@@ -437,9 +402,11 @@ fn list_tasks(conn: &Connection, filter: &TaskFilter) -> Result<Vec<Task>, AppEr
 /// Propagates SQL errors from the prepare, and the errors of `collect_tasks`.
 fn get_schedulable_tasks(conn: &Connection) -> Result<Vec<Task>, AppError> {
     let sql = format!(
-        "SELECT {TASK_SELECT_COLS} FROM tasks \
-         WHERE status IN ('pending', 'scheduled') \
-         AND time_logged_minutes < duration_minutes"
+        "{} WHERE status IN ('{}', '{}') \
+         AND time_logged_minutes < duration_minutes",
+        select_tasks_sql(),
+        status_to_str(TaskStatus::Pending),
+        status_to_str(TaskStatus::Scheduled),
     );
     let mut stmt = conn.prepare(&sql)?;
     collect_tasks(conn, &mut stmt, ())
@@ -465,11 +432,7 @@ fn list_labels(conn: &Connection) -> Result<Vec<LabelCount>, AppError> {
             task_count: row.get(1)?,
         })
     })?;
-    let mut labels = Vec::new();
-    for row in rows {
-        labels.push(row?);
-    }
-    Ok(labels)
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 impl LabelStore for SqliteStore {

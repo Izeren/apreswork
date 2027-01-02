@@ -3,10 +3,13 @@
 
 //! Tests for the `ChunkStore` implementation and chunk conversion helpers.
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use chrono::{DateTime, Duration, Utc};
 use test_case::test_case;
 
-use super::{create_labeled_task, make_test_chunk, make_test_task};
+use super::{
+    create_labeled_task, make_chunk_for_task, make_chunk_with_stored_task, make_test_task,
+    FIXTURE_CHUNK_DURATION_MINUTES,
+};
 use crate::db::sqlite::chunk::{chunk_status_from_str, chunk_status_to_str};
 use crate::db::sqlite::SqliteStore;
 use crate::domain::enums::ChunkStatus;
@@ -15,27 +18,11 @@ use crate::domain::models::Chunk;
 use crate::test_support::fixture_base;
 use crate::traits::storage::{ChunkStore, Store, TaskStore};
 
-#[test]
-fn create_and_get_chunk_roundtrip() {
-    let store = SqliteStore::new_in_memory();
-    let chunk = make_test_chunk(&store);
-
-    store.create_chunk(&chunk).expect("create_chunk");
-    let loaded = store
-        .get_chunk(&chunk.id)
-        .expect("get_chunk")
-        .expect("chunk should exist");
-
-    assert_eq!(loaded.id, chunk.id);
-    assert_eq!(loaded.task_id, chunk.task_id);
-    assert_eq!(loaded.start_time, chunk.start_time);
-    assert_eq!(loaded.end_time, chunk.end_time);
-    assert_eq!(loaded.status, chunk.status);
-    assert_eq!(loaded.is_fixed, chunk.is_fixed);
-    assert_eq!(loaded.logged_minutes, chunk.logged_minutes);
-    assert_eq!(loaded.completed_at, chunk.completed_at);
-    assert_eq!(loaded.google_event_id, chunk.google_event_id);
-}
+const HALF_CHUNK: i64 = FIXTURE_CHUNK_DURATION_MINUTES / 2;
+const ONE_MINUTE: i64 = 1;
+const EXPECTED_ONE_ROW: usize = 1;
+const EXPECTED_TWO_ROWS: usize = 2;
+const EXPECTED_THREE_ROWS: usize = 3;
 
 #[test]
 fn get_chunk_not_found() {
@@ -47,16 +34,16 @@ fn get_chunk_not_found() {
 #[test]
 fn update_chunk_roundtrip() {
     let store = SqliteStore::new_in_memory();
-    let mut chunk = make_test_chunk(&store);
+    let mut chunk = make_chunk_with_stored_task(&store);
     store.create_chunk(&chunk).expect("create_chunk");
 
     chunk.status = ChunkStatus::Completed;
     chunk.is_fixed = true;
-    chunk.logged_minutes = Some(45);
-    chunk.completed_at = Some(Utc.with_ymd_and_hms(2026, 3, 13, 19, 5, 0).unwrap());
-    chunk.google_event_id = Some("gcal-event-123".to_owned());
-    chunk.start_time = Utc.with_ymd_and_hms(2026, 3, 13, 17, 0, 0).unwrap();
-    chunk.end_time = Utc.with_ymd_and_hms(2026, 3, 13, 18, 0, 0).unwrap();
+    chunk.logged_minutes = Some(LOGGED_MINUTES_FIXTURE);
+    chunk.completed_at = Some(completed_at_fixture());
+    chunk.google_event_id = Some(GCAL_EVENT_FIXTURE.to_owned());
+    chunk.start_time = after_start(-FIXTURE_CHUNK_DURATION_MINUTES);
+    chunk.end_time = fixture_base();
     store.update_chunk(&chunk).expect("update_chunk");
 
     let loaded = store
@@ -65,9 +52,9 @@ fn update_chunk_roundtrip() {
         .expect("chunk should exist");
     assert_eq!(loaded.status, ChunkStatus::Completed);
     assert!(loaded.is_fixed);
-    assert_eq!(loaded.logged_minutes, Some(45));
+    assert_eq!(loaded.logged_minutes, Some(LOGGED_MINUTES_FIXTURE));
     assert_eq!(loaded.completed_at, chunk.completed_at);
-    assert_eq!(loaded.google_event_id, Some("gcal-event-123".to_owned()));
+    assert_eq!(loaded.google_event_id, Some(GCAL_EVENT_FIXTURE.to_owned()));
     assert_eq!(loaded.start_time, chunk.start_time);
     assert_eq!(loaded.end_time, chunk.end_time);
 }
@@ -75,7 +62,7 @@ fn update_chunk_roundtrip() {
 #[test]
 fn delete_chunk_removes_chunk() {
     let store = SqliteStore::new_in_memory();
-    let chunk = make_test_chunk(&store);
+    let chunk = make_chunk_with_stored_task(&store);
     store.create_chunk(&chunk).expect("create_chunk");
 
     store.delete_chunk(&chunk.id).expect("delete_chunk");
@@ -88,18 +75,18 @@ fn delete_chunk_removes_chunk() {
 fn get_chunks_for_task_filters_by_task() {
     let store = SqliteStore::new_in_memory();
 
-    let chunk_a1 = make_test_chunk(&store);
+    let chunk_a1 = make_chunk_with_stored_task(&store);
     store.create_chunk(&chunk_a1).expect("create chunk_a1");
 
     let chunk_a2 = Chunk {
-        id: uuid::Uuid::now_v7().to_string(),
-        start_time: Utc.with_ymd_and_hms(2026, 3, 13, 20, 0, 0).unwrap(),
-        end_time: Utc.with_ymd_and_hms(2026, 3, 13, 21, 0, 0).unwrap(),
+        id: uuid::Uuid::new_v4().to_string(),
+        start_time: after_start(FIXTURE_AGENDA_WINDOW_MINUTES),
+        end_time: after_start(FIXTURE_AGENDA_WINDOW_MINUTES + FIXTURE_CHUNK_DURATION_MINUTES),
         ..chunk_a1
     };
     store.create_chunk(&chunk_a2).expect("create chunk_a2");
 
-    let other_task_chunk = make_test_chunk(&store);
+    let other_task_chunk = make_chunk_with_stored_task(&store);
     store
         .create_chunk(&other_task_chunk)
         .expect("create other_task_chunk");
@@ -107,12 +94,12 @@ fn get_chunks_for_task_filters_by_task() {
     let chunks_a = store
         .get_chunks_for_task(&chunk_a2.task_id)
         .expect("get_chunks_for_task A");
-    assert_eq!(chunks_a.len(), 2);
+    assert_eq!(chunks_a.len(), EXPECTED_TWO_ROWS);
 
     let chunks_other = store
         .get_chunks_for_task(&other_task_chunk.task_id)
         .expect("get_chunks_for_task other");
-    assert_eq!(chunks_other.len(), 1);
+    assert_eq!(chunks_other.len(), EXPECTED_ONE_ROW);
 }
 
 #[test]
@@ -127,26 +114,27 @@ fn get_chunks_for_task_empty() {
     assert!(chunks.is_empty());
 }
 
-fn chunk_start() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 3, 13, 18, 0, 0).unwrap()
+const FIXTURE_AGENDA_WINDOW_MINUTES: i64 = 2 * FIXTURE_CHUNK_DURATION_MINUTES;
+
+fn after_start(minutes: i64) -> DateTime<Utc> {
+    fixture_base() + Duration::minutes(minutes)
 }
 
-// Offsets are minutes from chunk_start().
-#[test_case(-30, 30, 1 ; "overlap from left")]
-#[test_case(-180, -120, 0 ; "no overlap before")]
-#[test_case(-60, 0, 0 ; "adjacent before exclusive")]
-#[test_case(60, 120, 0 ; "adjacent after exclusive")]
-#[test_case(30, 90, 1 ; "overlap from right")]
+#[test_case(-HALF_CHUNK, HALF_CHUNK, EXPECTED_ONE_ROW ; "overlap from left")]
+#[test_case(-3 * FIXTURE_CHUNK_DURATION_MINUTES, -2 * FIXTURE_CHUNK_DURATION_MINUTES, 0 ; "no overlap before")]
+#[test_case(-FIXTURE_CHUNK_DURATION_MINUTES, 0, 0 ; "adjacent before exclusive")]
+#[test_case(-FIXTURE_CHUNK_DURATION_MINUTES - ONE_MINUTE, -ONE_MINUTE, 0 ; "one minute before chunk start excluded")]
+#[test_case(FIXTURE_CHUNK_DURATION_MINUTES, 2 * FIXTURE_CHUNK_DURATION_MINUTES, 0 ; "adjacent after exclusive")]
+#[test_case(FIXTURE_CHUNK_DURATION_MINUTES + ONE_MINUTE, 2 * FIXTURE_CHUNK_DURATION_MINUTES, 0 ; "one minute after chunk end excluded")]
+#[test_case(HALF_CHUNK, FIXTURE_CHUNK_DURATION_MINUTES + HALF_CHUNK, EXPECTED_ONE_ROW ; "overlap from right")]
+#[test_case(-FIXTURE_CHUNK_DURATION_MINUTES, ONE_MINUTE, EXPECTED_ONE_ROW ; "one minute overlap from left")]
+#[test_case(FIXTURE_CHUNK_DURATION_MINUTES - ONE_MINUTE, 2 * FIXTURE_CHUNK_DURATION_MINUTES, EXPECTED_ONE_ROW ; "one minute overlap from right")]
 fn get_chunks_in_range_cases(start_offset: i64, end_offset: i64, expected_count: usize) {
     let store = SqliteStore::new_in_memory();
-    let chunk = make_test_chunk(&store);
+    let chunk = make_chunk_with_stored_task(&store);
     store.create_chunk(&chunk).expect("create_chunk");
-    let base = chunk_start();
     let result = store
-        .get_chunks_in_range(
-            base + Duration::minutes(start_offset),
-            base + Duration::minutes(end_offset),
-        )
+        .get_chunks_in_range(after_start(start_offset), after_start(end_offset))
         .expect("get_chunks_in_range");
     assert_eq!(result.len(), expected_count);
 }
@@ -154,24 +142,24 @@ fn get_chunks_in_range_cases(start_offset: i64, end_offset: i64, expected_count:
 /// Seeds the store with four chunks and returns them as (auto, fixed, completed, fixed and
 /// completed), in that order. Panics when a chunk cannot be created.
 fn seed_chunk_variants(store: &SqliteStore) -> (Chunk, Chunk, Chunk, Chunk) {
-    let auto_chunk = make_test_chunk(store);
+    let auto_chunk = make_chunk_with_stored_task(store);
     store.create_chunk(&auto_chunk).expect("create auto");
 
-    let mut fixed_chunk = make_test_chunk(store);
+    let mut fixed_chunk = make_chunk_with_stored_task(store);
     fixed_chunk.is_fixed = true;
     store.create_chunk(&fixed_chunk).expect("create fixed");
 
-    let mut completed_chunk = make_test_chunk(store);
+    let mut completed_chunk = make_chunk_with_stored_task(store);
     completed_chunk.status = ChunkStatus::Completed;
-    completed_chunk.completed_at = Some(fixture_base());
+    completed_chunk.completed_at = Some(completed_at_fixture());
     store
         .create_chunk(&completed_chunk)
         .expect("create completed");
 
-    let mut fixed_completed = make_test_chunk(store);
+    let mut fixed_completed = make_chunk_with_stored_task(store);
     fixed_completed.is_fixed = true;
     fixed_completed.status = ChunkStatus::Completed;
-    fixed_completed.completed_at = Some(fixture_base());
+    fixed_completed.completed_at = Some(completed_at_fixture());
     store
         .create_chunk(&fixed_completed)
         .expect("create fixed+completed");
@@ -180,62 +168,71 @@ fn seed_chunk_variants(store: &SqliteStore) -> (Chunk, Chunk, Chunk, Chunk) {
 }
 
 #[test]
-fn get_auto_chunks_returns_non_fixed_non_completed() {
+fn get_fixed_or_completed_chunks_returns_correct_set() {
     let store = SqliteStore::new_in_memory();
-    let (auto_chunk, ..) = seed_chunk_variants(&store);
-
-    let auto = store.get_auto_chunks().expect("get_auto_chunks");
-    assert_eq!(auto.len(), 1);
-    assert_eq!(auto[0].id, auto_chunk.id);
-}
-
-#[test]
-fn get_all_fixed_and_completed_returns_correct_set() {
-    let store = SqliteStore::new_in_memory();
-    let (auto_chunk, fixed_chunk, completed_chunk, fixed_completed) = seed_chunk_variants(&store);
+    seed_chunk_variants(&store);
 
     let result = store
-        .get_all_fixed_and_completed()
-        .expect("get_all_fixed_and_completed");
-    assert_eq!(result.len(), 3);
-
-    let ids: Vec<&str> = result.iter().map(|c| c.id.as_str()).collect();
-    assert!(ids.contains(&fixed_chunk.id.as_str()));
-    assert!(ids.contains(&completed_chunk.id.as_str()));
-    assert!(ids.contains(&fixed_completed.id.as_str()));
-    assert!(!ids.contains(&auto_chunk.id.as_str()));
+        .get_fixed_or_completed_chunks()
+        .expect("get_fixed_or_completed_chunks");
+    assert_eq!(result.len(), EXPECTED_THREE_ROWS);
 }
 
-#[test_case(ChunkStatus::Scheduled, "scheduled" ; "scheduled roundtrips")]
-#[test_case(ChunkStatus::Completed, "completed" ; "completed roundtrips")]
-fn chunk_status_helpers_roundtrip(variant: ChunkStatus, expected_str: &str) {
+#[test_case(0, false, false, true ; "auto")]
+#[test_case(1, true, true, false ; "fixed")]
+#[test_case(2, true, false, false ; "completed")]
+#[test_case(3, true, false, false ; "fixed and completed")]
+fn fixed_chunk_query_membership(
+    variant_index: usize,
+    in_fixed_or_completed: bool,
+    in_fixed_scheduled: bool,
+    in_auto: bool,
+) {
+    let store = SqliteStore::new_in_memory();
+    let (auto_chunk, fixed_chunk, completed_chunk, fixed_completed) = seed_chunk_variants(&store);
+    let variants = [auto_chunk, fixed_chunk, completed_chunk, fixed_completed];
+    let id = &variants[variant_index].id;
+
+    let auto = store.get_auto_chunks().expect("get_auto_chunks");
+    assert_eq!(auto.iter().any(|c| &c.id == id), in_auto);
+
+    let fixed_or_completed = store
+        .get_fixed_or_completed_chunks()
+        .expect("get_fixed_or_completed_chunks");
+    assert_eq!(
+        fixed_or_completed.iter().any(|c| &c.id == id),
+        in_fixed_or_completed
+    );
+
+    let fixed_scheduled = store
+        .get_fixed_scheduled_chunks()
+        .expect("get_fixed_scheduled_chunks");
+    assert_eq!(
+        fixed_scheduled.iter().any(|c| &c.id == id),
+        in_fixed_scheduled
+    );
+}
+
+#[test_case(ChunkStatus::Scheduled, "scheduled" ; "scheduled")]
+#[test_case(ChunkStatus::Completed, "completed" ; "completed")]
+fn chunk_status_to_str_maps_variant(variant: ChunkStatus, expected_str: &str) {
     assert_eq!(chunk_status_to_str(variant), expected_str);
-    assert_eq!(chunk_status_from_str(expected_str).unwrap(), variant);
 }
 
-#[test]
-fn chunk_status_from_str_rejects_unknown() {
-    assert!(chunk_status_from_str("bogus").is_err());
-}
-
-/// Create a chunk in the `fixture_base` window for the given task.
-fn make_chunk_for_task(task_id: &str) -> Chunk {
-    let base = fixture_base();
-    Chunk {
-        id: uuid::Uuid::now_v7().to_string(),
-        task_id: task_id.to_owned(),
-        start_time: base,
-        end_time: base + chrono::Duration::hours(1),
-        ..Chunk::test_default()
-    }
+#[test_case("scheduled", Some(ChunkStatus::Scheduled) ; "scheduled parses")]
+#[test_case("completed", Some(ChunkStatus::Completed) ; "completed parses")]
+#[test_case("bogus", None ; "unknown rejected")]
+#[test_case("Scheduled", None ; "uppercase rejected")]
+#[test_case("", None ; "empty rejected")]
+fn chunk_status_from_str_cases(input: &str, expected: Option<ChunkStatus>) {
+    assert_eq!(chunk_status_from_str(input).ok(), expected);
 }
 
 /// Agenda items in the fixture window, which starts at `fixture_base()` and lasts
 /// `FIXTURE_AGENDA_WINDOW_MINUTES`. Panics when the agenda query fails.
 fn agenda_for_fixture_day(store: &SqliteStore) -> Vec<AgendaItem> {
-    let base = fixture_base();
     store
-        .get_agenda_in_range(base, base + chrono::Duration::hours(2))
+        .get_agenda_in_range(fixture_base(), after_start(FIXTURE_AGENDA_WINDOW_MINUTES))
         .expect("get_agenda_in_range")
 }
 
@@ -254,7 +251,7 @@ fn get_agenda_in_range_labels_no_cross_contamination() {
         .expect("create chunk_b");
 
     let items = agenda_for_fixture_day(&store);
-    assert_eq!(items.len(), 2);
+    assert_eq!(items.len(), EXPECTED_TWO_ROWS);
 
     let item_a = items
         .iter()
@@ -269,18 +266,24 @@ fn get_agenda_in_range_labels_no_cross_contamination() {
     assert_eq!(item_b.task_labels, vec!["bar"]);
 }
 
-#[test]
-fn get_agenda_in_range_no_labels_returns_empty_vec() {
+/// A new in-memory store that holds one task with one chunk from `make_chunk_for_task`.
+/// Panics when an insert fails.
+fn store_with_one_chunk() -> SqliteStore {
     let store = SqliteStore::new_in_memory();
-
     let task = make_test_task(&store);
     store.create_task(&task).expect("create task");
     store
         .create_chunk(&make_chunk_for_task(&task.id))
         .expect("create chunk");
+    store
+}
+
+#[test]
+fn get_agenda_in_range_no_labels_returns_empty_vec() {
+    let store = store_with_one_chunk();
 
     let items = agenda_for_fixture_day(&store);
-    assert_eq!(items.len(), 1);
+    assert_eq!(items.len(), EXPECTED_ONE_ROW);
     assert_eq!(items[0].task_labels, [] as [String; 0]);
 }
 
@@ -290,66 +293,101 @@ fn get_agenda_in_range_two_chunks_same_task_both_get_labels() {
 
     let task = create_labeled_task(&store, &["shared"]);
 
-    let base = fixture_base();
     let chunk1 = Chunk {
-        id: uuid::Uuid::now_v7().to_string(),
-        task_id: task.id.clone(),
-        start_time: base,
-        end_time: base + chrono::Duration::minutes(30),
-        ..Chunk::test_default()
+        end_time: after_start(HALF_CHUNK),
+        ..make_chunk_for_task(&task.id)
     };
     let chunk2 = Chunk {
-        id: uuid::Uuid::now_v7().to_string(),
-        task_id: task.id.clone(),
-        start_time: base + chrono::Duration::minutes(30),
-        end_time: base + chrono::Duration::hours(1),
-        ..Chunk::test_default()
+        start_time: after_start(HALF_CHUNK),
+        ..make_chunk_for_task(&task.id)
     };
     store.create_chunk(&chunk1).expect("create chunk1");
     store.create_chunk(&chunk2).expect("create chunk2");
 
     let items = agenda_for_fixture_day(&store);
-    assert_eq!(items.len(), 2);
-    for item in &items {
-        assert_eq!(
-            item.task_labels,
-            vec!["shared"],
-            "both agenda items must carry the task label"
-        );
-    }
+    assert_eq!(items.len(), EXPECTED_TWO_ROWS);
+    let labels: Vec<&[String]> = items.iter().map(|i| i.task_labels.as_slice()).collect();
+    assert_eq!(
+        labels,
+        [["shared"]; EXPECTED_TWO_ROWS],
+        "both agenda items must carry the task label"
+    );
 }
 
-fn no_optionals(_chunk: &mut Chunk) {}
+#[test_case(-2 * FIXTURE_CHUNK_DURATION_MINUTES, 0, 0 ; "range ends at chunk start exclusive")]
+#[test_case(-2 * FIXTURE_CHUNK_DURATION_MINUTES - ONE_MINUTE, -ONE_MINUTE, 0 ; "one minute before chunk start excluded")]
+#[test_case(FIXTURE_CHUNK_DURATION_MINUTES, 2 * FIXTURE_CHUNK_DURATION_MINUTES, 0 ; "range starts at chunk end exclusive")]
+#[test_case(FIXTURE_CHUNK_DURATION_MINUTES + ONE_MINUTE, 2 * FIXTURE_CHUNK_DURATION_MINUTES, 0 ; "one minute after chunk end excluded")]
+#[test_case(-2 * FIXTURE_CHUNK_DURATION_MINUTES, ONE_MINUTE, EXPECTED_ONE_ROW ; "one minute overlap from left")]
+#[test_case(FIXTURE_CHUNK_DURATION_MINUTES - ONE_MINUTE, 2 * FIXTURE_CHUNK_DURATION_MINUTES, EXPECTED_ONE_ROW ; "one minute overlap from right")]
+fn get_agenda_in_range_boundary_cases(start_offset: i64, end_offset: i64, expected_count: usize) {
+    let store = store_with_one_chunk();
 
-fn all_optionals(chunk: &mut Chunk) {
-    chunk.logged_minutes = Some(55);
-    chunk.completed_at = Some(completed_at_fixture());
-    chunk.google_event_id = Some("gcal-abc-123".to_owned());
+    let items = store
+        .get_agenda_in_range(after_start(start_offset), after_start(end_offset))
+        .expect("get_agenda_in_range");
+    assert_eq!(items.len(), expected_count);
 }
 
-fn completed_at_fixture() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 3, 13, 19, 5, 0).unwrap()
-}
-
-#[test_case(no_optionals, None, None, None ; "all optional None")]
-#[test_case(all_optionals, Some(55), Some(completed_at_fixture()), Some("gcal-abc-123") ; "all optional Some")]
-fn create_chunk_optional_fields_roundtrip(
-    setup: fn(&mut Chunk),
-    expected_logged: Option<i64>,
-    expected_completed_at: Option<DateTime<Utc>>,
-    expected_gcal: Option<&str>,
+#[test_case(ChunkStatus::Scheduled, FIXTURE_CHUNK_DURATION_MINUTES - ONE_MINUTE, 0 ; "cutoff one minute before chunk end excluded")]
+#[test_case(ChunkStatus::Scheduled, FIXTURE_CHUNK_DURATION_MINUTES, 0 ; "cutoff equal to chunk end excluded")]
+#[test_case(ChunkStatus::Scheduled, FIXTURE_CHUNK_DURATION_MINUTES + ONE_MINUTE, EXPECTED_ONE_ROW ; "cutoff one minute after chunk end included")]
+#[test_case(ChunkStatus::Completed, FIXTURE_CHUNK_DURATION_MINUTES + ONE_MINUTE, 0 ; "completed chunk past cutoff excluded")]
+fn get_past_due_scheduled_chunks_cutoff_cases(
+    status: ChunkStatus,
+    cutoff_offset: i64,
+    expected_count: usize,
 ) {
     let store = SqliteStore::new_in_memory();
-    let mut chunk = make_test_chunk(&store);
-    setup(&mut chunk);
+    let task = make_test_task(&store);
+    store.create_task(&task).expect("create task");
+    let mut chunk = make_chunk_for_task(&task.id);
+    chunk.status = status;
+    store.create_chunk(&chunk).expect("create chunk");
+
+    let cutoff = after_start(cutoff_offset);
+    let result = store
+        .get_past_due_scheduled_chunks(cutoff)
+        .expect("get_past_due_scheduled_chunks");
+    assert_eq!(result.len(), expected_count);
+}
+
+const LOGGED_MINUTES_FIXTURE: i64 = 55;
+const COMPLETED_AT_OFFSET_MINUTES: i64 = 5;
+const GCAL_EVENT_FIXTURE: &str = "gcal-abc-123";
+
+#[test_case(false, false, false ; "none set")]
+#[test_case(true, false, false ; "logged only")]
+#[test_case(false, true, false ; "completed only")]
+#[test_case(false, false, true ; "gcal only")]
+#[test_case(true, true, false ; "logged and completed")]
+#[test_case(true, false, true ; "logged and gcal")]
+#[test_case(false, true, true ; "completed and gcal")]
+#[test_case(true, true, true ; "all set")]
+fn create_chunk_optional_fields_roundtrip(has_logged: bool, has_completed: bool, has_gcal: bool) {
+    let store = SqliteStore::new_in_memory();
+    let mut chunk = make_chunk_with_stored_task(&store);
+    chunk.logged_minutes = has_logged.then_some(LOGGED_MINUTES_FIXTURE);
+    chunk.completed_at = has_completed.then(completed_at_fixture);
+    chunk.google_event_id = has_gcal.then(|| GCAL_EVENT_FIXTURE.to_owned());
     store.create_chunk(&chunk).expect("create_chunk");
     let loaded = store
         .get_chunk(&chunk.id)
         .expect("get_chunk")
         .expect("chunk should exist");
-    assert_eq!(loaded.logged_minutes, expected_logged);
-    assert_eq!(loaded.completed_at, expected_completed_at);
-    assert_eq!(loaded.google_event_id, expected_gcal.map(str::to_owned));
+    assert_eq!(loaded.id, chunk.id);
+    assert_eq!(loaded.task_id, chunk.task_id);
+    assert_eq!(loaded.start_time, chunk.start_time);
+    assert_eq!(loaded.end_time, chunk.end_time);
+    assert_eq!(loaded.status, chunk.status);
+    assert_eq!(loaded.is_fixed, chunk.is_fixed);
+    assert_eq!(loaded.logged_minutes, chunk.logged_minutes);
+    assert_eq!(loaded.completed_at, chunk.completed_at);
+    assert_eq!(loaded.google_event_id, chunk.google_event_id);
+}
+
+fn completed_at_fixture() -> DateTime<Utc> {
+    after_start(FIXTURE_CHUNK_DURATION_MINUTES + COMPLETED_AT_OFFSET_MINUTES)
 }
 
 #[test]
@@ -360,7 +398,7 @@ fn get_fixed_scheduled_chunks_via_tx_store_visible_in_transaction() {
     store
         .with_tx(&mut |tx| {
             let result = tx.get_fixed_scheduled_chunks()?;
-            assert_eq!(result.len(), 1);
+            assert_eq!(result.len(), EXPECTED_ONE_ROW);
             assert_eq!(result[0].id, fixed_chunk.id);
             Ok(())
         })
@@ -368,35 +406,9 @@ fn get_fixed_scheduled_chunks_via_tx_store_visible_in_transaction() {
 }
 
 #[test]
-fn get_fixed_scheduled_chunks_returns_only_fixed_scheduled() {
-    let store = SqliteStore::new_in_memory();
-    let (auto_chunk, fixed_chunk, completed_chunk, fixed_completed) = seed_chunk_variants(&store);
-
-    let result = store
-        .get_fixed_scheduled_chunks()
-        .expect("get_fixed_scheduled_chunks");
-    assert_eq!(result.len(), 1);
-    assert_eq!(result[0].id, fixed_chunk.id);
-
-    let ids: Vec<&str> = result.iter().map(|c| c.id.as_str()).collect();
-    assert!(
-        !ids.contains(&auto_chunk.id.as_str()),
-        "auto should not be returned"
-    );
-    assert!(
-        !ids.contains(&completed_chunk.id.as_str()),
-        "completed should not be returned"
-    );
-    assert!(
-        !ids.contains(&fixed_completed.id.as_str()),
-        "fixed+completed should not be returned"
-    );
-}
-
-#[test]
 fn delete_task_cascades_to_chunks() {
     let store = SqliteStore::new_in_memory();
-    let chunk = make_test_chunk(&store);
+    let chunk = make_chunk_with_stored_task(&store);
     store.create_chunk(&chunk).expect("create_chunk");
 
     assert!(store.get_chunk(&chunk.id).expect("get").is_some());

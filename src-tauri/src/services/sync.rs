@@ -1,29 +1,47 @@
 // Copyright 2026 Aleksandr Iushmanov (@izeren)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Calendar-sync service functions.
-//!
-//! Stateless free functions that orchestrate the `CalendarSync` trait and
-//! the `Store` trait. `pull_external_events` refreshes the local mirror from
-//! the provider; `disconnect_provider` wipes all local sync state on exit.
+//! Stateless free functions that take their collaborators as arguments.
+
+use std::time::Instant;
 
 use chrono::{DateTime, Duration, SubsecRound, Utc};
 
-use crate::domain::models::{ChunkSyncState, ExternalEventRecord, GoogleAuthState};
+use crate::domain::models::{AppConfig, ChunkSyncState, ExternalEventRecord, GoogleAuthState};
 use crate::error::AppError;
 use crate::services::trigger::RescheduleTrigger;
 use crate::traits::calendar_sync::{
     CalendarSync, ChunkEventPayload, ExternalEvent, RemoteChunkEvent, SyncOp, SyncOpResult,
     UserEventPayload,
 };
+use crate::traits::clock::ClockProvider;
 use crate::traits::scheduling::{ScheduleResult, Scheduler};
 use crate::traits::storage::Store;
 
-/// Disconnect the calendar provider and wipe all LOCAL sync state.
-///
-/// Decision 6 disconnect semantics: token file + `google_auth` +
-/// `chunk_sync_state` + `external_events` are cleared. Remote data is never
-/// touched.
+const PULL_WINDOW_BACK_DAYS: i64 = 7;
+/// Remote deletions up to this count never trigger the mass-delete guard.
+const MASS_DELETE_MIN_CHUNKS: usize = 5;
+/// The guard triggers when the remote deletions exceed the larger of `MASS_DELETE_MIN_CHUNKS`
+/// and the synced chunks divided by this divisor.
+const MASS_DELETE_FRACTION_DIVISOR: usize = 2;
+pub(crate) const CHUNK_EVENT_HEADER: &str = "Après Work";
+pub(super) const KEY_PULL_CALENDAR_IDS: &str = "pull_calendar_ids";
+const KEY_LAST_SYNC_AT: &str = "last_sync_at";
+pub(crate) const KEY_LAST_SYNC_ERROR: &str = "last_sync_error";
+/// The stored `KEY_LAST_SYNC_ERROR` value when there is no error.
+pub(crate) const NO_SYNC_ERROR: &str = "";
+
+/// Logs `what` with the time elapsed since `started`, at info level.
+fn log_timed(clock: &dyn ClockProvider, started: Instant, what: std::fmt::Arguments<'_>) {
+    log::info!("{what} in {}ms", clock.elapsed_since(started).as_millis());
+}
+
+fn horizon_end(config: &AppConfig, now: DateTime<Utc>) -> DateTime<Utc> {
+    now + Duration::days(config.planning_horizon_days)
+}
+
+/// Disconnects the calendar provider, then clears the local Google auth, chunk sync state and
+/// external events. Remote data is never touched.
 ///
 /// The provider disconnect runs FIRST (outside the transaction).
 ///
@@ -56,7 +74,9 @@ pub(crate) fn parse_pull_calendar_ids(raw: Option<&str>) -> Result<Vec<String>, 
         return Ok(vec![]);
     }
     serde_json::from_str::<Vec<String>>(trimmed).map_err(|_| {
-        AppError::Validation("pull_calendar_ids must be a JSON array of calendar ids".into())
+        AppError::Validation(format!(
+            "{KEY_PULL_CALENDAR_IDS} must be a JSON array of calendar ids"
+        ))
     })
 }
 
@@ -70,8 +90,7 @@ pub(crate) fn parse_pull_calendar_ids(raw: Option<&str>) -> Result<Vec<String>, 
 /// array of strings.
 /// Returns [`AppError::Database`] on storage failure.
 pub fn get_pull_calendars(store: &dyn Store) -> Result<Vec<String>, AppError> {
-    let raw = store.get_config_value("pull_calendar_ids")?;
-    // Reuse the ONE parse definition so read and write sides share one format.
+    let raw = store.get_config_value(KEY_PULL_CALENDAR_IDS)?;
     parse_pull_calendar_ids(raw.as_deref())
 }
 
@@ -86,12 +105,8 @@ pub fn set_pull_calendars(store: &dyn Store, ids: &[String]) -> Result<(), AppEr
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut deduped: Vec<String> = Vec::with_capacity(ids.len());
     for raw_id in ids {
+        require_non_blank(raw_id, "calendar id")?;
         let trimmed = raw_id.trim();
-        if trimmed.is_empty() {
-            return Err(AppError::Validation(
-                "calendar ids must be non-empty".into(),
-            ));
-        }
         if seen.insert(trimmed) {
             deduped.push(trimmed.to_owned());
         }
@@ -100,7 +115,7 @@ pub fn set_pull_calendars(store: &dyn Store, ids: &[String]) -> Result<(), AppEr
     // Serialize in the same JSON-array format that parse_pull_calendar_ids reads.
     let json = serde_json::to_string(&deduped)
         .map_err(|e| AppError::Internal(format!("failed to serialise calendar ids: {e}")))?;
-    store.set_config_value("pull_calendar_ids", &json)
+    store.set_config_value(KEY_PULL_CALENDAR_IDS, &json)
 }
 
 /// Builds the mirror record of a provider event, shared by the mirror pull and the user-event
@@ -109,7 +124,12 @@ pub fn set_pull_calendars(store: &dyn Store, ids: &[String]) -> Result<(), AppEr
 /// whole seconds and keeps its fraction.
 fn external_event_to_record(event: ExternalEvent, now: DateTime<Utc>) -> ExternalEventRecord {
     ExternalEventRecord {
-        id: uuid::Uuid::now_v7().to_string(),
+        id: uuid::Uuid::new_v7(uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            u64::try_from(now.timestamp()).unwrap_or_default(),
+            now.timestamp_subsec_nanos(),
+        ))
+        .to_string(),
         calendar_id: event.calendar_id,
         event_id: event.event_id,
         title: event.title,
@@ -146,15 +166,13 @@ pub fn pull_external_events(
     store: &dyn Store,
     sync: &dyn CalendarSync,
     now: DateTime<Utc>,
+    clock: &dyn ClockProvider,
 ) -> Result<(), AppError> {
     if !sync.is_available() {
         return Ok(());
     }
 
     let ids = get_pull_calendars(store)?;
-    if ids.is_empty() {
-        return Ok(());
-    }
 
     // TODO(atomicity): cross-method transaction is missing; see commit_external_event_change.
     let mirrored_calendar_ids = store.get_mirrored_calendar_ids()?;
@@ -163,21 +181,24 @@ pub fn pull_external_events(
     }
 
     let config = store.get_config()?;
-    let window_start = now - Duration::days(7);
-    let window_end = now + Duration::days(config.planning_horizon_days);
+    let window_start = now - Duration::days(PULL_WINDOW_BACK_DAYS);
+    let window_end = horizon_end(&config, now);
 
     for calendar_id in &ids {
-        let started = std::time::Instant::now();
+        let started = clock.instant();
         let events = sync.list_events(now, calendar_id, window_start, window_end)?;
         let records: Vec<ExternalEventRecord> = events
             .into_iter()
             .map(|ev| external_event_to_record(ev, now))
             .collect();
         store.replace_external_events_in_window(calendar_id, window_start, window_end, &records)?;
-        log::info!(
-            "sync: pulled {} events from calendar {calendar_id} in {}ms",
-            records.len(),
-            started.elapsed().as_millis()
+        log_timed(
+            clock,
+            started,
+            format_args!(
+                "sync: pulled {} events from calendar {calendar_id}",
+                records.len()
+            ),
         );
     }
 
@@ -207,8 +228,9 @@ pub fn pull_and_reschedule(
     scheduler: &dyn Scheduler,
     trigger: &RescheduleTrigger,
     now: DateTime<Utc>,
+    clock: &dyn ClockProvider,
 ) -> Result<ScheduleResult, AppError> {
-    pull_external_events(store, sync, now)?;
+    pull_external_events(store, sync, now, clock)?;
     let _guard = trigger.mutation_guard()?;
     crate::services::scheduling::reschedule(store, scheduler, now)
 }
@@ -223,11 +245,29 @@ fn require_non_blank(value: &str, field: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Validate a user-event payload: non-blank title and a positive duration.
+/// Returns the mirrored row that has these ids. Gives `AppError::Validation` when `calendar_id`
+/// or `event_id` is blank after trim, and `AppError::NotFound` when no mirrored row has these
+/// ids. Propagates the errors of `get_external_event`. See [`require_non_blank`] for the
+/// trust-boundary rule.
+fn require_mirrored_event(
+    store: &dyn Store,
+    calendar_id: &str,
+    event_id: &str,
+) -> Result<ExternalEventRecord, AppError> {
+    require_non_blank(calendar_id, "calendar id")?;
+    require_non_blank(event_id, "event id")?;
+    store
+        .get_external_event(calendar_id, event_id)?
+        .ok_or_else(|| AppError::NotFound {
+            entity: "external event".to_owned(),
+            id: event_id.to_owned(),
+        })
+}
+
+/// Gives `AppError::Validation` when the title is blank after trim or when `start` is not
+/// before `end`.
 fn validate_user_event_payload(payload: &UserEventPayload) -> Result<(), AppError> {
-    if payload.title.trim().is_empty() {
-        return Err(AppError::Validation("event title must not be empty".into()));
-    }
+    require_non_blank(&payload.title, "event title")?;
     if payload.start >= payload.end {
         return Err(AppError::Validation(
             "event start must be before end".into(),
@@ -317,19 +357,11 @@ pub fn update_user_event(
     payload: &UserEventPayload,
     now: DateTime<Utc>,
 ) -> Result<ExternalEventRecord, AppError> {
-    require_non_blank(calendar_id, "calendar id")?;
-    require_non_blank(event_id, "event id")?;
     validate_user_event_payload(payload)?;
 
-    // Trust-boundary: only act on mirrored events (defensive). The check runs
-    // outside the guard, so concurrent pull could remove the row; TOCTOU is benign
-    // — the re-mirror re-inserts the Google-confirmed row.
-    let Some(existing) = store.get_external_event(calendar_id, event_id)? else {
-        return Err(AppError::NotFound {
-            entity: "external event".to_owned(),
-            id: event_id.to_owned(),
-        });
-    };
+    // The check runs outside the guard, so a concurrent pull can remove the row.
+    // TOCTOU is benign: the re-mirror re-inserts the Google-confirmed row.
+    let existing = require_mirrored_event(store, calendar_id, event_id)?;
 
     let event = sync.update_user_event(now, calendar_id, event_id, payload)?;
     let mut record = external_event_to_record(event, now);
@@ -365,19 +397,7 @@ pub fn delete_user_event(
     event_id: &str,
     now: DateTime<Utc>,
 ) -> Result<(), AppError> {
-    require_non_blank(calendar_id, "calendar id")?;
-    require_non_blank(event_id, "event id")?;
-
-    // Trust-boundary guard: only act on events we already mirror. As in
-    // `update_user_event`, the check sits outside the mutation guard; the TOCTOU is
-    // benign — the provider delete is idempotent and the mirror delete is a no-op on
-    // an already-absent row.
-    if store.get_external_event(calendar_id, event_id)?.is_none() {
-        return Err(AppError::NotFound {
-            entity: "external event".to_owned(),
-            id: event_id.to_owned(),
-        });
-    }
+    require_mirrored_event(store, calendar_id, event_id)?;
 
     sync.delete_user_event(now, calendar_id, event_id)?;
 
@@ -396,9 +416,9 @@ fn make_chunk_description(
     total: usize,
 ) -> String {
     let marker = if total > 1 {
-        format!("Part {} of {} — Après Work", chunk_index + 1, total)
+        format!("Part {} of {total} — {CHUNK_EVENT_HEADER}", chunk_index + 1)
     } else {
-        "Après Work".to_owned()
+        CHUNK_EVENT_HEADER.to_owned()
     };
     match &task.description {
         Some(desc) if !desc.trim().is_empty() => {
@@ -420,10 +440,27 @@ fn chunk_index_in_task(
         .unwrap_or(0)
 }
 
-/// Recompute a chunk's sync base — `synced_title`/`synced_description` reflect
-/// the chunk's current position within the task's ordering — and persist it via
-/// `upsert_chunk_sync_state`. Silently returns if the owning task row is gone,
-/// matching the pre-extraction `else continue`.
+/// Loads the task of a chunk and builds the chunk's event description. `None` if the task row is
+/// gone. Otherwise gives the task and the description, which uses the chunk's position among the
+/// task's chunks sorted by start time.
+/// Propagates the errors of `get_task` and `get_chunks_for_task`.
+fn chunk_task_and_description(
+    store: &dyn Store,
+    chunk: &crate::domain::models::Chunk,
+) -> Result<Option<(crate::domain::models::Task, String)>, AppError> {
+    let Some(task) = store.get_task(&chunk.task_id)? else {
+        return Ok(None);
+    };
+    let mut sorted = store.get_chunks_for_task(&chunk.task_id)?;
+    sorted.sort_by_key(|c| c.start_time);
+    let index = chunk_index_in_task(&chunk.id, &sorted);
+    let description = make_chunk_description(&task, index, sorted.len());
+    Ok(Some((task, description)))
+}
+
+/// Records the chunk's current times, the title of its task, and its event description as its
+/// sync base. Does nothing when the task row is gone. Propagates the errors of
+/// `chunk_task_and_description` and `upsert_chunk_sync_state`.
 fn upsert_chunk_sync_base(
     tx: &dyn Store,
     chunk: &crate::domain::models::Chunk,
@@ -431,13 +468,9 @@ fn upsert_chunk_sync_base(
     etag: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<(), AppError> {
-    let Some(task) = tx.get_task(&chunk.task_id)? else {
+    let Some((task, desc)) = chunk_task_and_description(tx, chunk)? else {
         return Ok(());
     };
-    let mut sorted = tx.get_chunks_for_task(&chunk.task_id)?;
-    sorted.sort_by_key(|c| c.start_time);
-    let idx = chunk_index_in_task(&chunk.id, &sorted);
-    let desc = make_chunk_description(&task, idx, sorted.len());
 
     tx.upsert_chunk_sync_state(&ChunkSyncState {
         chunk_id: chunk.id.clone(),
@@ -445,15 +478,35 @@ fn upsert_chunk_sync_base(
         etag: etag.map(str::to_owned),
         synced_start: chunk.start_time,
         synced_end: chunk.end_time,
-        synced_title: task.title.clone(),
+        synced_title: task.title,
         synced_description: desc,
         updated_at: now,
     })?;
     Ok(())
 }
 
-/// v1 remote-move validation: the moved end must not exceed the task's deadline.
-fn validate_remote_move(new_end: DateTime<Utc>, task: &crate::domain::models::Task) -> bool {
+/// Reads the chunk again and records its sync base when `is_current` accepts it.
+/// Does nothing when the chunk is gone or its task row is gone.
+/// Propagates the errors of `get_chunk` and `upsert_chunk_sync_base`.
+fn record_chunk_base(
+    tx: &dyn Store,
+    chunk_id: &str,
+    event_id: &str,
+    etag: Option<&str>,
+    now: DateTime<Utc>,
+    is_current: impl FnOnce(&crate::domain::models::Chunk) -> bool,
+) -> Result<(), AppError> {
+    match tx.get_chunk(chunk_id)? {
+        Some(chunk) if is_current(&chunk) => {
+            upsert_chunk_sync_base(tx, &chunk, event_id, etag, now)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// True when `new_end` is not after the task deadline. A task without a deadline always gives
+/// true.
+fn is_within_deadline(new_end: DateTime<Utc>, task: &crate::domain::models::Task) -> bool {
     task.deadline.is_none_or(|dl| new_end <= dl)
 }
 
@@ -467,15 +520,24 @@ fn store_calendar_id(store: &dyn Store, calendar_id: &str) -> Result<(), AppErro
     })
 }
 
-/// Compare two instants at the provider's storage precision (whole seconds).
-///
+const WHOLE_SECONDS: u16 = 0;
+
 /// Google Calendar truncates event times to whole seconds (verified live
 /// 2026-07-16: a pushed sub-second time comes back truncated). Every
 /// local-vs-base and remote-vs-base time comparison in the merge must use
 /// this, or sub-second drift between what we recorded and what the provider
 /// echoes reads as a permanent change and flags false conflicts.
 fn times_match(a: DateTime<Utc>, b: DateTime<Utc>) -> bool {
-    a.trunc_subsecs(0) == b.trunc_subsecs(0)
+    a.trunc_subsecs(WHOLE_SECONDS) == b.trunc_subsecs(WHOLE_SECONDS)
+}
+
+fn span_differs(
+    start_a: DateTime<Utc>,
+    end_a: DateTime<Utc>,
+    start_b: DateTime<Utc>,
+    end_b: DateTime<Utc>,
+) -> bool {
+    !times_match(start_a, start_b) || !times_match(end_a, end_b)
 }
 
 /// How many provider events a [`sync_cycle`] push touched, by op kind.
@@ -526,6 +588,7 @@ pub fn sync_cycle(
     scheduler: &dyn Scheduler,
     trigger: &RescheduleTrigger,
     now: DateTime<Utc>,
+    clock: &dyn ClockProvider,
 ) -> Result<PushCounts, AppError> {
     if !sync.is_available() {
         return Ok(PushCounts::default());
@@ -533,7 +596,10 @@ pub fn sync_cycle(
 
     let calendar_id = {
         let auth = store.get_google_auth()?;
-        if let Some(id) = auth.and_then(|a| a.calendar_id).filter(|s| !s.is_empty()) {
+        if let Some(id) = auth
+            .and_then(|a| a.calendar_id)
+            .filter(|s| !s.trim().is_empty())
+        {
             id
         } else {
             let new_id = sync.ensure_app_calendar(now)?;
@@ -543,14 +609,14 @@ pub fn sync_cycle(
     };
 
     let config = store.get_config()?;
-    let horizon_end = now + Duration::days(config.planning_horizon_days);
+    let horizon_end = horizon_end(&config, now);
 
-    let started_fetch = std::time::Instant::now();
+    let started_fetch = clock.instant();
     let remote_events = sync.list_app_calendar_events(now, &calendar_id, now, horizon_end)?;
-    log::info!(
-        "sync_cycle: fetched {} remote events in {}ms",
-        remote_events.len(),
-        started_fetch.elapsed().as_millis()
+    log_timed(
+        clock,
+        started_fetch,
+        format_args!("sync_cycle: fetched {} remote events", remote_events.len()),
     );
     let remote_by_event_id: std::collections::HashMap<&str, &RemoteChunkEvent> = remote_events
         .iter()
@@ -580,31 +646,24 @@ pub fn sync_cycle(
 
         let mut ops: Vec<SyncOp> = vec![];
         let mut accepted_moves: Vec<(String, String, Option<String>)> = vec![];
+        let mut moves_to_apply: Vec<(&str, DateTime<Utc>, DateTime<Utc>)> = vec![];
         let mut reschedule_task_ids: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut chunk_updated_at_snapshot: std::collections::HashMap<String, DateTime<Utc>> =
             std::collections::HashMap::new();
-        let mut chunks_to_delete: Vec<String> = vec![];
+        let mut chunks_to_delete: Vec<&str> = vec![];
 
         for chunk in &chunks_in_range {
             chunk_updated_at_snapshot.insert(chunk.id.clone(), chunk.updated_at);
 
-            let Some(task) = store.get_task(&chunk.task_id)? else {
+            let Some((task, description)) = chunk_task_and_description(store, chunk)? else {
                 continue;
             };
 
-            let mut sorted_chunks = store.get_chunks_for_task(&chunk.task_id)?;
-            sorted_chunks.sort_by_key(|c| c.start_time);
-            let chunk_index = chunk_index_in_task(&chunk.id, &sorted_chunks);
-            let total = sorted_chunks.len();
-
-            let title = task.title.clone();
-            let description = make_chunk_description(&task, chunk_index, total);
-
             let payload = ChunkEventPayload {
                 chunk_id: chunk.id.clone(),
-                title: title.clone(),
-                description: description.clone(),
+                title: task.title.clone(),
+                description,
                 start: chunk.start_time,
                 end: chunk.end_time,
             };
@@ -613,66 +672,70 @@ pub fn sync_cycle(
                 None => {
                     ops.push(SyncOp::Create(payload));
                 }
-                Some(base) => {
-                    match remote_by_event_id.get(base.event_id.as_str()) {
-                        None => {
-                            chunks_to_delete.push(chunk.id.clone());
-                            reschedule_task_ids.insert(chunk.task_id.clone());
-                        }
-                        Some(remote) => {
-                            let local_time_changed =
-                                !times_match(chunk.start_time, base.synced_start)
-                                    || !times_match(chunk.end_time, base.synced_end);
-                            let local_content_changed = title != base.synced_title
-                                || description != base.synced_description;
-                            let remote_time_changed = !times_match(remote.start, base.synced_start)
-                                || !times_match(remote.end, base.synced_end);
+                Some(base) => match remote_by_event_id.get(base.event_id.as_str()) {
+                    None => {
+                        chunks_to_delete.push(chunk.id.as_str());
+                        reschedule_task_ids.insert(chunk.task_id.clone());
+                    }
+                    Some(remote) => {
+                        let local_time_changed = span_differs(
+                            chunk.start_time,
+                            chunk.end_time,
+                            base.synced_start,
+                            base.synced_end,
+                        );
+                        let local_content_changed = payload.title != base.synced_title
+                            || payload.description != base.synced_description;
+                        let remote_time_changed = span_differs(
+                            remote.start,
+                            remote.end,
+                            base.synced_start,
+                            base.synced_end,
+                        );
 
-                            if !local_time_changed && !local_content_changed && !remote_time_changed
-                            {
-                                // Case C: nothing changed — skip.
-                            } else if remote_time_changed
-                                && !local_time_changed
-                                && !local_content_changed
-                            {
-                                if validate_remote_move(remote.end, &task) {
-                                    log::info!(
-                                        "sync_cycle: accepting remote move for chunk {} (pinned)",
-                                        chunk.id
-                                    );
-                                    accepted_moves.push((
-                                        chunk.id.clone(),
-                                        base.event_id.clone(),
-                                        remote.etag.clone(),
-                                    ));
-                                    reschedule_task_ids.insert(chunk.task_id.clone());
-                                } else {
-                                    ops.push(SyncOp::Update {
-                                        event_id: base.event_id.clone(),
-                                        payload,
-                                    });
-                                }
-                            } else {
-                                if remote_time_changed {
-                                    let cid = &chunk.id;
-                                    log::info!(
-                                        "sync_cycle: conflict on chunk {cid} — both changed, app wins"
-                                    );
-                                }
-                                ops.push(SyncOp::Update {
-                                    event_id: base.event_id.clone(),
-                                    payload,
-                                });
+                        let local_changed = local_time_changed || local_content_changed;
+
+                        if remote_time_changed
+                            && !local_changed
+                            && is_within_deadline(remote.end, &task)
+                        {
+                            log::info!(
+                                "sync_cycle: accepting remote move for chunk {} (pinned)",
+                                chunk.id
+                            );
+                            moves_to_apply.push((chunk.id.as_str(), remote.start, remote.end));
+                            accepted_moves.push((
+                                chunk.id.clone(),
+                                base.event_id.clone(),
+                                remote.etag.clone(),
+                            ));
+                            reschedule_task_ids.insert(chunk.task_id.clone());
+                        } else if local_changed || remote_time_changed {
+                            if local_changed && remote_time_changed {
+                                let cid = &chunk.id;
+                                log::info!(
+                                    "sync_cycle: conflict on chunk {cid} — both changed, app wins"
+                                );
                             }
+                            ops.push(SyncOp::Update {
+                                event_id: base.event_id.clone(),
+                                payload,
+                            });
                         }
                     }
-                }
+                },
             }
         }
 
         let remote_deleted_count = chunks_to_delete.len();
         let synced_count = bases.len();
-        if synced_count > 0 && remote_deleted_count > std::cmp::max(5, synced_count / 2) {
+        if synced_count > 0
+            && remote_deleted_count
+                > std::cmp::max(
+                    MASS_DELETE_MIN_CHUNKS,
+                    synced_count / MASS_DELETE_FRACTION_DIVISOR,
+                )
+        {
             return Err(AppError::CalendarSync(format!(
                 "sync_cycle: mass delete guard triggered ({remote_deleted_count} of \
                  {synced_count} synced chunks missing from remote)"
@@ -692,17 +755,7 @@ pub fn sync_cycle(
             });
         }
 
-        let moves_to_apply: Vec<(String, DateTime<Utc>, DateTime<Utc>)> = accepted_moves
-            .iter()
-            .filter_map(|(chunk_id, event_id, _)| {
-                remote_by_event_id
-                    .get(event_id.as_str())
-                    .map(|r| (chunk_id.clone(), r.start, r.end))
-            })
-            .collect();
-
-        // TODO(atomicity): chunk mutations and chunk_sync_state updates should be one
-        // cross-store transaction once with_tx cross-method support exists.
+        // TODO(atomicity): cross-method transaction is missing; see commit_external_event_change.
         store.with_tx(&mut |tx| {
             for chunk_id in &chunks_to_delete {
                 tx.delete_chunk(chunk_id)?;
@@ -733,9 +786,9 @@ pub fn sync_cycle(
             reschedule_task_ids,
             chunk_updated_at_snapshot,
         }
-    }; // _guard dropped
+    };
 
-    let started_push = std::time::Instant::now();
+    let started_push = clock.instant();
     let results = if decision.ops.is_empty() {
         vec![]
     } else {
@@ -751,58 +804,56 @@ pub fn sync_cycle(
             SyncOp::Delete { .. } => push_counts.deleted += 1,
         }
     }
-    log::info!(
-        "sync_cycle: pushed {} ops ({} created, {} updated, {} deleted) in {}ms",
-        decision.ops.len(),
-        push_counts.created,
-        push_counts.updated,
-        push_counts.deleted,
-        started_push.elapsed().as_millis()
+    log_timed(
+        clock,
+        started_push,
+        format_args!(
+            "sync_cycle: pushed {} ops ({} created, {} updated, {} deleted)",
+            decision.ops.len(),
+            push_counts.created,
+            push_counts.updated,
+            push_counts.deleted
+        ),
     );
 
     {
         let _guard = trigger.mutation_guard()?;
         store.with_tx(&mut |tx| {
-            for (_, result) in decision.ops.iter().zip(results.iter()) {
-                match result {
-                    SyncOpResult::Created { chunk_id, event_id, etag }
-                    | SyncOpResult::Updated { chunk_id, event_id, etag } => {
-                        // Staleness check: skip if chunk changed since Step 2.
-                        if let Some(chunk) = tx.get_chunk(chunk_id)? {
-                            if decision.chunk_updated_at_snapshot.get(chunk_id)
-                                != Some(&chunk.updated_at)
-                            {
-                                log::info!(
-                                    "sync_cycle: chunk {chunk_id} changed during push, skipping base update"
-                                );
-                                continue;
-                            }
-                            upsert_chunk_sync_base(
-                                tx,
-                                &chunk,
-                                event_id,
-                                etag.as_deref(),
-                                now,
-                            )?;
-                        }
-                    }
-                    SyncOpResult::Deleted => {
-                        // Chunk already deleted in Step 2 → base cascaded. Nothing to do.
-                    }
+            for result in &results {
+                let (SyncOpResult::Created {
+                    chunk_id,
+                    event_id,
+                    etag,
                 }
+                | SyncOpResult::Updated {
+                    chunk_id,
+                    event_id,
+                    etag,
+                }) = result
+                else {
+                    continue;
+                };
+                record_chunk_base(tx, chunk_id, event_id, etag.as_deref(), now, |chunk| {
+                    let unchanged =
+                        decision.chunk_updated_at_snapshot.get(chunk_id) == Some(&chunk.updated_at);
+                    if !unchanged {
+                        log::info!(
+                            "sync_cycle: chunk {chunk_id} changed during push, skipping base update"
+                        );
+                    }
+                    unchanged
+                })?;
             }
 
             // Update bases for accepted remote moves (the remote time was already applied to the
             // chunk row; no SyncOp issued).
             for (chunk_id, event_id, etag) in &decision.accepted_moves {
-                if let Some(chunk) = tx.get_chunk(chunk_id)? {
-                    upsert_chunk_sync_base(tx, &chunk, event_id, etag.as_deref(), now)?;
-                }
+                record_chunk_base(tx, chunk_id, event_id, etag.as_deref(), now, |_| true)?;
             }
 
             Ok(())
         })?;
-    } // _guard dropped
+    }
 
     if !decision.reschedule_task_ids.is_empty() {
         let _guard = trigger.mutation_guard()?;
@@ -833,11 +884,11 @@ pub struct SyncStatus {
 /// Returns [`AppError::Database`] on storage failure.
 pub fn get_sync_status(store: &dyn Store) -> Result<SyncStatus, AppError> {
     let last_sync_at = store
-        .get_config_value("last_sync_at")?
+        .get_config_value(KEY_LAST_SYNC_AT)?
         .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
         .map(|dt| dt.with_timezone(&Utc));
     let last_sync_error = store
-        .get_config_value("last_sync_error")?
+        .get_config_value(KEY_LAST_SYNC_ERROR)?
         .filter(|s| !s.trim().is_empty());
     Ok(SyncStatus {
         last_sync_at,
@@ -889,23 +940,25 @@ pub fn sync_now(
     scheduler: &dyn Scheduler,
     trigger: &RescheduleTrigger,
     now: DateTime<Utc>,
+    clock: &dyn ClockProvider,
 ) -> Result<SyncOutcome, AppError> {
-    let started = std::time::Instant::now();
-    let outcome = pull_and_reschedule(store, sync, scheduler, trigger, now).and_then(|schedule| {
-        sync_cycle(store, sync, scheduler, trigger, now)
-            .map(|pushed| SyncOutcome { schedule, pushed })
-    });
+    let started = clock.instant();
+    let outcome =
+        pull_and_reschedule(store, sync, scheduler, trigger, now, clock).and_then(|schedule| {
+            sync_cycle(store, sync, scheduler, trigger, now, clock)
+                .map(|pushed| SyncOutcome { schedule, pushed })
+        });
 
     if sync.is_available() {
         match &outcome {
             Ok(_) => {
-                store.set_config_value("last_sync_at", &now.to_rfc3339())?;
-                store.set_config_value("last_sync_error", "")?;
+                store.set_config_value(KEY_LAST_SYNC_AT, &now.to_rfc3339())?;
+                store.set_config_value(KEY_LAST_SYNC_ERROR, NO_SYNC_ERROR)?;
             }
-            Err(e) => store.set_config_value("last_sync_error", &e.to_string())?,
+            Err(e) => store.set_config_value(KEY_LAST_SYNC_ERROR, &e.to_string())?,
         }
     }
-    log::info!("sync_now: total {}ms", started.elapsed().as_millis());
+    log_timed(clock, started, format_args!("sync_now: finished"));
     outcome
 }
 

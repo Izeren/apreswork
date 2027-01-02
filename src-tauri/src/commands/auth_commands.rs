@@ -15,14 +15,33 @@ use chrono::Utc;
 
 use crate::domain::models::ExternalEventRecord;
 use crate::error::AppError;
-use crate::services::sync::SyncStatus;
+use crate::services::sync::{SyncStatus, KEY_LAST_SYNC_ERROR, NO_SYNC_ERROR};
+use crate::services::trigger::RescheduleTrigger;
 use crate::state::{ActiveState, SyncWriteHandles};
-use crate::traits::calendar_sync::{AuthStatus, ExternalCalendar, UserEventPayload};
-use crate::traits::scheduling::ScheduleResult;
+use crate::traits::calendar_sync::{AuthStatus, CalendarSync, ExternalCalendar, UserEventPayload};
+use crate::traits::clock::{ClockProvider, SystemClock};
+use crate::traits::scheduling::{ScheduleResult, Scheduler};
+use crate::traits::storage::Store;
 
-/// Run `f` on a blocking-safe worker thread (`spawn_blocking`) and await it,
-/// mapping a cancelled/panicked task to [`AppError::Internal`]. `what` names
-/// the task in the error message.
+type ServiceRefs<'a> = (
+    &'a dyn Store,
+    &'a dyn CalendarSync,
+    &'a dyn Scheduler,
+    &'a RescheduleTrigger,
+);
+
+fn service_refs(handles: &SyncWriteHandles) -> ServiceRefs<'_> {
+    let (store, sync, scheduler, trigger) = handles;
+    (
+        store.as_ref(),
+        sync.as_ref(),
+        scheduler.as_ref(),
+        trigger.as_ref(),
+    )
+}
+
+/// Runs `f` on Tauri's blocking pool and returns its result. `what` names the task in the error
+/// message. Returns `AppError::Internal` if the spawned task panics or is cancelled.
 ///
 /// Use this for any provider call that makes blocking HTTP requests — those must not run on a
 /// tokio worker thread (constructing or dropping a `reqwest::blocking::Client` there panics
@@ -135,6 +154,22 @@ pub async fn google_list_calendars(
     run_blocking("calendar list", move || sync.list_calendars(now)).await
 }
 
+fn run_sync_service<T>(
+    handles: &SyncWriteHandles,
+    now: chrono::DateTime<Utc>,
+    op: impl FnOnce(
+        &dyn Store,
+        &dyn CalendarSync,
+        &dyn Scheduler,
+        &RescheduleTrigger,
+        chrono::DateTime<Utc>,
+        &dyn ClockProvider,
+    ) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    let (store, sync, scheduler, trigger) = service_refs(handles);
+    op(store, sync, scheduler, trigger, now, &SystemClock)
+}
+
 /// Refresh the external-event mirror then run a full reschedule.
 ///
 /// Delegates to [`crate::services::sync::pull_and_reschedule`]: pull is outside
@@ -150,14 +185,7 @@ pub fn run_pull_and_reschedule(
     handles: SyncWriteHandles,
     now: chrono::DateTime<Utc>,
 ) -> Result<ScheduleResult, AppError> {
-    let (store, sync, scheduler, trigger) = handles;
-    crate::services::sync::pull_and_reschedule(
-        store.as_ref(),
-        sync.as_ref(),
-        scheduler.as_ref(),
-        trigger.as_ref(),
-        now,
-    )
+    run_sync_service(&handles, now, crate::services::sync::pull_and_reschedule)
 }
 
 /// Runs `f` with the active profile's sync write handles and the current time, on the blocking
@@ -210,14 +238,7 @@ pub fn run_sync_now(
     handles: SyncWriteHandles,
     now: chrono::DateTime<Utc>,
 ) -> Result<crate::services::sync::SyncOutcome, AppError> {
-    let (store, sync, scheduler, trigger) = handles;
-    crate::services::sync::sync_now(
-        store.as_ref(),
-        sync.as_ref(),
-        scheduler.as_ref(),
-        trigger.as_ref(),
-        now,
-    )
+    run_sync_service(&handles, now, crate::services::sync::sync_now)
 }
 
 /// See [`run_sync_now`] for the sync behavior.
@@ -256,7 +277,9 @@ pub fn get_sync_status(active: tauri::State<'_, ActiveState>) -> Result<SyncStat
 #[tauri::command]
 pub fn clear_sync_error(active: tauri::State<'_, ActiveState>) -> Result<(), AppError> {
     let state = active.get()?;
-    state.store.set_config_value("last_sync_error", "")
+    state
+        .store
+        .set_config_value(KEY_LAST_SYNC_ERROR, NO_SYNC_ERROR)
 }
 
 /// Creates a user-owned calendar event in the provider and the local mirror, and triggers a
@@ -278,17 +301,16 @@ pub async fn create_user_event(
     calendar_id: String,
     payload: UserEventPayload,
 ) -> Result<ExternalEventRecord, AppError> {
-    let (store, sync, scheduler, trigger) = active.sync_write_handles()?;
-
-    run_blocking("create user event", move || {
+    run_sync_tauri_op(&active, "create user event", move |handles, now| {
+        let (store, sync, scheduler, trigger) = service_refs(&handles);
         crate::services::sync::create_user_event(
-            store.as_ref(),
-            sync.as_ref(),
-            scheduler.as_ref(),
-            trigger.as_ref(),
+            store,
+            sync,
+            scheduler,
+            trigger,
             &calendar_id,
             &payload,
-            Utc::now(),
+            now,
         )
     })
     .await
@@ -315,18 +337,17 @@ pub async fn update_user_event(
     event_id: String,
     payload: UserEventPayload,
 ) -> Result<ExternalEventRecord, AppError> {
-    let (store, sync, scheduler, trigger) = active.sync_write_handles()?;
-
-    run_blocking("update user event", move || {
+    run_sync_tauri_op(&active, "update user event", move |handles, now| {
+        let (store, sync, scheduler, trigger) = service_refs(&handles);
         crate::services::sync::update_user_event(
-            store.as_ref(),
-            sync.as_ref(),
-            scheduler.as_ref(),
-            trigger.as_ref(),
+            store,
+            sync,
+            scheduler,
+            trigger,
             &calendar_id,
             &event_id,
             &payload,
-            Utc::now(),
+            now,
         )
     })
     .await
@@ -350,17 +371,16 @@ pub async fn delete_user_event(
     calendar_id: String,
     event_id: String,
 ) -> Result<(), AppError> {
-    let (store, sync, scheduler, trigger) = active.sync_write_handles()?;
-
-    run_blocking("delete user event", move || {
+    run_sync_tauri_op(&active, "delete user event", move |handles, now| {
+        let (store, sync, scheduler, trigger) = service_refs(&handles);
         crate::services::sync::delete_user_event(
-            store.as_ref(),
-            sync.as_ref(),
-            scheduler.as_ref(),
-            trigger.as_ref(),
+            store,
+            sync,
+            scheduler,
+            trigger,
             &calendar_id,
             &event_id,
-            Utc::now(),
+            now,
         )
     })
     .await

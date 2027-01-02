@@ -13,6 +13,7 @@ pub(crate) mod google_http;
 pub mod google_token;
 pub mod noop;
 
+use crate::traits::clock::SystemClock;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -43,15 +44,21 @@ pub(crate) fn resolve_client_creds(
     }
 }
 
+fn google_pair(sync: google::GoogleCalendarSync) -> (Arc<dyn CalendarSync>, Arc<dyn BackupTarget>) {
+    let sync = Arc::new(sync);
+    let backup = Arc::new(GoogleDriveBackup::new(sync.clone()));
+    (sync, backup)
+}
+
+/// Builds the calendar and backup providers from a Google sync result. An `Err` logs an error
+/// and falls back to the noop providers.
 fn google_arm_from_sync(
     sync_result: Result<google::GoogleCalendarSync, AppError>,
 ) -> (Arc<dyn CalendarSync>, Arc<dyn BackupTarget>) {
     match sync_result {
         Ok(s) => {
             log::info!("calendar: using Google Calendar sync provider");
-            let sync = Arc::new(s);
-            let backup = Arc::new(GoogleDriveBackup::new(sync.clone()));
-            (sync, backup)
+            google_pair(s)
         }
         Err(e) => {
             log::error!(
@@ -62,19 +69,18 @@ fn google_arm_from_sync(
     }
 }
 
-/// When using Google provider and credentials, providers share one client (same account, same token file).
-#[must_use]
-pub fn providers_from_config(
+/// Chooses the calendar and backup providers from `sync_provider` and the credentials. Google
+/// with credentials calls `new_google`. Google without credentials, an unknown name, and no
+/// name give the noop providers and log the reason.
+fn select_providers(
     sync_provider: Option<&str>,
     creds: Option<google::GoogleCredentials>,
-    token_path: &Path,
+    new_google: impl FnOnce(google::GoogleCredentials) -> Result<google::GoogleCalendarSync, AppError>,
 ) -> (Arc<dyn CalendarSync>, Arc<dyn BackupTarget>) {
     match (sync_provider, creds) {
-        (Some(SYNC_PROVIDER_GOOGLE), Some(c)) => {
-            google_arm_from_sync(google::GoogleCalendarSync::new(c, token_path))
-        }
+        (Some(SYNC_PROVIDER_GOOGLE), Some(c)) => google_arm_from_sync(new_google(c)),
         (Some(SYNC_PROVIDER_GOOGLE), None) => {
-            log::info!("calendar: sync_provider is 'google' but no Google credentials available — using noop");
+            log::info!("calendar: sync_provider is '{SYNC_PROVIDER_GOOGLE}' but no Google credentials available — using noop");
             noop_providers()
         }
         (Some(other), _) => {
@@ -88,6 +94,18 @@ pub fn providers_from_config(
     }
 }
 
+/// When using Google provider and credentials, providers share one client (same account, same token file).
+#[must_use]
+pub fn providers_from_config(
+    sync_provider: Option<&str>,
+    creds: Option<google::GoogleCredentials>,
+    token_path: &Path,
+) -> (Arc<dyn CalendarSync>, Arc<dyn BackupTarget>) {
+    select_providers(sync_provider, creds, |c| {
+        google::GoogleCalendarSync::new(c, token_path, Arc::new(SystemClock))
+    })
+}
+
 /// Select providers using a pre-built keyring (test only — avoids OS keyring IPC).
 #[cfg(test)]
 pub(crate) fn providers_with_mock_keyring(
@@ -95,15 +113,11 @@ pub(crate) fn providers_with_mock_keyring(
     creds: Option<google::GoogleCredentials>,
     keyring: google_token::KeyringStore,
 ) -> (Arc<dyn CalendarSync>, Arc<dyn BackupTarget>) {
-    match (sync_provider, creds) {
-        (Some(SYNC_PROVIDER_GOOGLE), Some(c)) => {
-            let s = google::GoogleCalendarSync::new_with_mock_keyring(c, keyring);
-            let sync = Arc::new(s);
-            let backup = Arc::new(GoogleDriveBackup::new(sync.clone()));
-            (sync, backup)
-        }
-        _ => noop_providers(),
-    }
+    select_providers(sync_provider, creds, |c| {
+        Ok(google::GoogleCalendarSync::new_with_mock_keyring(
+            c, keyring,
+        ))
+    })
 }
 
 #[cfg(test)]

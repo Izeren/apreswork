@@ -8,23 +8,59 @@
 //! (rate limit or 5xx) with truncated exponential backoff. Tokens are NEVER
 //! logged or included in error messages.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use reqwest::StatusCode;
 
 use super::{
     api_base_of, build_events_url, execute_authorized_raw, BackoffPolicy, GoogleCalendarSync,
+    TIME_ZONE_UTC,
 };
 use crate::error::AppError;
-use crate::traits::calendar_sync::{ChunkEventPayload, SyncOp, SyncOpResult};
+use crate::traits::calendar_sync::{ChunkEventPayload, SyncOp, SyncOpResult, CHUNK_MARKER_KEY};
 
 /// Each inner call counts against the per-user quota, so this cap sets only the
 /// round-trip count, not throttling.
 pub(crate) const BATCH_MAX_OPS: usize = 250;
 
+pub(super) const BATCH_PATH: &str = "/batch/calendar/v3";
+pub(super) const HTTP_VERSION_LINE: &str = "HTTP/1.1";
+
 /// Ceiling for any single retry backoff sleep (Google's suggested maximum for
 /// truncated exponential backoff).
-const MAX_BACKOFF: Duration = Duration::from_secs(64);
+pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(64);
+
+const HTTP_SUCCESS_MIN: u16 = StatusCode::OK.as_u16();
+const HTTP_SUCCESS_END_EXCLUSIVE: u16 = StatusCode::MULTIPLE_CHOICES.as_u16();
+const HTTP_FORBIDDEN: u16 = StatusCode::FORBIDDEN.as_u16();
+const HTTP_NOT_FOUND: u16 = StatusCode::NOT_FOUND.as_u16();
+const HTTP_TOO_MANY_REQUESTS: u16 = StatusCode::TOO_MANY_REQUESTS.as_u16();
+const HTTP_INTERNAL_SERVER_ERROR: u16 = StatusCode::INTERNAL_SERVER_ERROR.as_u16();
+const HTTP_BAD_GATEWAY: u16 = StatusCode::BAD_GATEWAY.as_u16();
+const HTTP_SERVICE_UNAVAILABLE: u16 = StatusCode::SERVICE_UNAVAILABLE.as_u16();
+const HTTP_GATEWAY_TIMEOUT: u16 = StatusCode::GATEWAY_TIMEOUT.as_u16();
+const MAX_BACKOFF_SHIFT: u32 = u32::BITS - 1;
+const BOUNDARY_PARAM: &str = "boundary=";
+
+/// What a failed batch HTTP status refers to.
+#[derive(Clone, Copy)]
+enum BatchScope {
+    Request,
+    Operation,
+}
+
+impl BatchScope {
+    /// Word that names the scope in a batch error message.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Operation => "operation",
+        }
+    }
+}
 
 /// One decoded inner response from a `multipart/mixed` batch reply.
 #[derive(Debug)]
@@ -41,7 +77,12 @@ enum Slot {
     Retry,
 }
 
-/// Google Calendar batch endpoint, derived from the injected API base.
+fn is_success_status(status: u16) -> bool {
+    (HTTP_SUCCESS_MIN..HTTP_SUCCESS_END_EXCLUSIVE).contains(&status)
+}
+
+/// Deriving the batch URL from `api_base`, rather than storing a second endpoint, keeps one
+/// injected base and rules out host drift.
 ///
 /// Gives `AppError::CalendarSync` when `api_base` or the joined `BATCH_PATH` is not a valid
 /// URL.
@@ -49,21 +90,17 @@ fn batch_url(api_base: &str) -> Result<String, AppError> {
     let base = url::Url::parse(api_base)
         .map_err(|e| AppError::CalendarSync(format!("internal: invalid API base URL: {e}")))?;
     let batch = base
-        .join("/batch/calendar/v3")
+        .join(BATCH_PATH)
         .map_err(|e| AppError::CalendarSync(format!("internal: invalid batch URL: {e}")))?;
     Ok(batch.to_string())
 }
 
-/// Host-relative path for the events collection of `calendar_id`.
-fn events_path(api_base: &str, calendar_id: &str) -> Result<String, AppError> {
-    Ok(build_events_url(api_base, calendar_id, None)?
-        .path()
-        .to_owned())
-}
-
-/// Host-relative path for a single event resource under `calendar_id`.
-fn event_path(api_base: &str, calendar_id: &str, event_id: &str) -> Result<String, AppError> {
-    Ok(build_events_url(api_base, calendar_id, Some(event_id))?
+fn resource_path(
+    api_base: &str,
+    calendar_id: &str,
+    event_id: Option<&str>,
+) -> Result<String, AppError> {
+    Ok(build_events_url(api_base, calendar_id, event_id)?
         .path()
         .to_owned())
 }
@@ -72,8 +109,8 @@ fn chunk_event_fields(payload: &ChunkEventPayload) -> serde_json::Value {
     serde_json::json!({
         "summary": payload.title,
         "description": payload.description,
-        "start": {"dateTime": payload.start.to_rfc3339(), "timeZone": "UTC"},
-        "end":   {"dateTime": payload.end.to_rfc3339(),   "timeZone": "UTC"},
+        "start": {"dateTime": payload.start.to_rfc3339(), "timeZone": TIME_ZONE_UTC},
+        "end":   {"dateTime": payload.end.to_rfc3339(),   "timeZone": TIME_ZONE_UTC},
     })
 }
 
@@ -82,16 +119,13 @@ fn chunk_create_body(payload: &ChunkEventPayload) -> serde_json::Value {
     let mut body = chunk_event_fields(payload);
     body["reminders"] = serde_json::json!({"useDefault": false, "overrides": []});
     body["extendedProperties"] =
-        serde_json::json!({"private": {"apreswork_chunk_id": payload.chunk_id}});
+        serde_json::json!({"private": {CHUNK_MARKER_KEY: payload.chunk_id}});
     body
 }
 
-/// Build the `events.patch` body for a scheduled chunk (time/content only).
-///
-/// Omits `extendedProperties` and `reminders`: the chunk marker set on create is
-/// preserved by the PATCH merge, and reminders stay as first written.
-fn chunk_update_body(payload: &ChunkEventPayload) -> serde_json::Value {
-    chunk_event_fields(payload)
+/// The line that opens a multipart part. The closing delimiter appends `--`.
+fn multipart_delimiter(boundary: &str) -> String {
+    format!("--{boundary}")
 }
 
 /// Builds the multipart/mixed body for `ops` and returns `(boundary, body)`. Gives
@@ -104,11 +138,12 @@ fn encode_batch(
     calendar_id: &str,
     ops: &[(usize, &SyncOp)],
 ) -> Result<(String, String), AppError> {
-    let boundary = format!("batch_{}", uuid::Uuid::now_v7());
+    let boundary = format!("batch_{}", uuid::Uuid::new_v4());
+    let events_path = resource_path(api_base, calendar_id, None)?;
     let mut body = String::new();
+    let delimiter = multipart_delimiter(&boundary);
     for &(index, op) in ops {
-        body.push_str("--");
-        body.push_str(&boundary);
+        body.push_str(&delimiter);
         body.push_str("\r\nContent-Type: application/http\r\nContent-ID: <item-");
         body.push_str(&index.to_string());
         body.push_str(">\r\n\r\n");
@@ -116,24 +151,28 @@ fn encode_batch(
         let (method, path, json_body) = match op {
             SyncOp::Create(payload) => (
                 "POST",
-                events_path(api_base, calendar_id)?,
+                Cow::Borrowed(events_path.as_str()),
                 Some(chunk_create_body(payload)),
             ),
             // The PATCH merge keeps the chunk marker and the reminders set on create.
             SyncOp::Update { event_id, payload } => (
                 "PATCH",
-                event_path(api_base, calendar_id, event_id)?,
-                Some(chunk_update_body(payload)),
+                Cow::Owned(resource_path(api_base, calendar_id, Some(event_id))?),
+                Some(chunk_event_fields(payload)),
             ),
-            SyncOp::Delete { event_id } => {
-                ("DELETE", event_path(api_base, calendar_id, event_id)?, None)
-            }
+            SyncOp::Delete { event_id } => (
+                "DELETE",
+                Cow::Owned(resource_path(api_base, calendar_id, Some(event_id))?),
+                None,
+            ),
         };
 
         body.push_str(method);
         body.push(' ');
         body.push_str(&path);
-        body.push_str(" HTTP/1.1\r\n");
+        body.push(' ');
+        body.push_str(HTTP_VERSION_LINE);
+        body.push_str("\r\n");
         if let Some(json_body) = json_body {
             let serialized = serde_json::to_string(&json_body).map_err(|e| {
                 AppError::CalendarSync(format!("internal: batch body serialize error: {e}"))
@@ -145,8 +184,7 @@ fn encode_batch(
             body.push_str("\r\n");
         }
     }
-    body.push_str("--");
-    body.push_str(&boundary);
+    body.push_str(&delimiter);
     body.push_str("--\r\n");
     Ok((boundary, body))
 }
@@ -154,8 +192,8 @@ fn encode_batch(
 /// Returns the boundary parameter of a Content-Type header, unquoted and without the parameters
 /// after `;`. Gives `None` when the boundary is absent or empty.
 fn boundary_from_content_type(content_type: &str) -> Option<String> {
-    let idx = content_type.to_ascii_lowercase().find("boundary=")?;
-    let start = idx.saturating_add("boundary=".len());
+    let idx = content_type.to_ascii_lowercase().find(BOUNDARY_PARAM)?;
+    let start = idx.saturating_add(BOUNDARY_PARAM.len());
     let raw = content_type
         .get(start..)?
         .split(';')
@@ -187,13 +225,13 @@ fn parse_batch_response(
     let boundary = boundary_from_content_type(content_type).ok_or_else(|| {
         AppError::CalendarSync("Google batch response missing multipart boundary".into())
     })?;
-    let delimiter = format!("--{boundary}");
+    let delimiter = multipart_delimiter(&boundary);
 
     let mut parts = Vec::new();
     for segment in body.split(delimiter.as_str()).skip(1) {
         let trimmed = segment.trim_start_matches(['\r', '\n']);
         if trimmed.starts_with("--") {
-            break; // closing delimiter: "--{boundary}--"
+            break;
         }
         if trimmed.trim().is_empty() {
             continue;
@@ -212,10 +250,7 @@ fn parse_batch_part(segment: &str) -> Result<BatchInnerResponse, AppError> {
         .map(|(_, rest)| rest)
         .ok_or_else(|| AppError::CalendarSync("Google batch response part is malformed".into()))?;
 
-    // Split the embedded response into its status+headers block and its body.
-    let (head, inner_body) = inner
-        .split_once("\r\n\r\n")
-        .map_or((inner, ""), |(head, body)| (head, body));
+    let (head, inner_body) = inner.split_once("\r\n\r\n").unwrap_or((inner, ""));
 
     let mut lines = head.split("\r\n");
     let status = lines
@@ -242,8 +277,12 @@ fn parse_batch_part(segment: &str) -> Result<BatchInnerResponse, AppError> {
 /// errors. `HTTP_FORBIDDEN` is retryable only when the body names a usage or rate limit.
 fn inner_is_retryable(status: u16, body: &str) -> bool {
     match status {
-        429 | 500 | 502 | 503 | 504 => true,
-        403 => {
+        HTTP_TOO_MANY_REQUESTS
+        | HTTP_INTERNAL_SERVER_ERROR
+        | HTTP_BAD_GATEWAY
+        | HTTP_SERVICE_UNAVAILABLE
+        | HTTP_GATEWAY_TIMEOUT => true,
+        HTTP_FORBIDDEN => {
             body.contains("usageLimits")
                 || body.contains("rateLimitExceeded")
                 || body.contains("userRateLimitExceeded")
@@ -261,17 +300,24 @@ struct EventWriteResponse {
 /// Gives `AppError::CalendarSync` when the body does not match `EventWriteResponse`.
 fn parse_event_write(body: &str) -> Result<EventWriteResponse, AppError> {
     serde_json::from_str(body)
-        .map_err(|e| AppError::CalendarSync(format!("Google API response parse error: {e}")))
+        .map_err(|e| AppError::CalendarSync(format!("{}: {e}", super::PARSE_ERR_PREFIX)))
 }
 
-/// A non-2xx inner response: retry if retryable, else a permanent error.
+/// Builds the error for a failed batch request or operation with the HTTP status.
+fn http_failure(scope: BatchScope, status: u16) -> AppError {
+    AppError::CalendarSync(format!(
+        "Google batch {} failed with HTTP {status}",
+        scope.as_str()
+    ))
+}
+
+/// Classifies a non-success inner response. Gives `Slot::Retry` when `inner_is_retryable` is
+/// true. Otherwise gives `AppError::CalendarSync` for the operation.
 fn non_success_slot(status: u16, body: &str) -> Result<Slot, AppError> {
     if inner_is_retryable(status, body) {
         Ok(Slot::Retry)
     } else {
-        Err(AppError::CalendarSync(format!(
-            "Google batch operation failed with HTTP {status}"
-        )))
+        Err(http_failure(BatchScope::Operation, status))
     }
 }
 
@@ -282,53 +328,41 @@ fn non_success_slot(status: u16, body: &str) -> Result<Slot, AppError> {
 /// that is not an event.
 fn classify_part(op: &SyncOp, part: &BatchInnerResponse) -> Result<Slot, AppError> {
     let status = part.status;
-    let success = (200..300).contains(&status);
-    match op {
-        SyncOp::Delete { .. } => {
-            // 404 = already gone; idempotent success.
-            if success || status == 404 {
-                Ok(Slot::Done(SyncOpResult::Deleted))
-            } else {
-                non_success_slot(status, &part.body)
-            }
-        }
+    // An already-deleted event is an idempotent success.
+    let already_deleted = matches!(op, SyncOp::Delete { .. }) && status == HTTP_NOT_FOUND;
+    if !already_deleted && !is_success_status(status) {
+        return non_success_slot(status, &part.body);
+    }
+    let result = match op {
+        SyncOp::Delete { .. } => SyncOpResult::Deleted,
         SyncOp::Create(payload) => {
-            if success {
-                let resp = parse_event_write(&part.body)?;
-                Ok(Slot::Done(SyncOpResult::Created {
-                    chunk_id: payload.chunk_id.clone(),
-                    event_id: resp.id,
-                    etag: resp.etag,
-                }))
-            } else {
-                non_success_slot(status, &part.body)
+            let EventWriteResponse { id, etag } = parse_event_write(&part.body)?;
+            SyncOpResult::Created {
+                chunk_id: payload.chunk_id.clone(),
+                event_id: id,
+                etag,
             }
         }
         SyncOp::Update { event_id, payload } => {
-            if success {
-                // We already know the event_id; only the etag matters from the body.
-                let resp = parse_event_write(&part.body)?;
-                Ok(Slot::Done(SyncOpResult::Updated {
-                    chunk_id: payload.chunk_id.clone(),
-                    event_id: event_id.clone(),
-                    etag: resp.etag,
-                }))
-            } else {
-                non_success_slot(status, &part.body)
+            let EventWriteResponse { etag, .. } = parse_event_write(&part.body)?;
+            SyncOpResult::Updated {
+                chunk_id: payload.chunk_id.clone(),
+                event_id: event_id.clone(),
+                etag,
             }
         }
-    }
+    };
+    Ok(Slot::Done(result))
 }
 
-/// Random jitter in `[0, base)` derived from the sub-second nanos of `now`
-/// (desyncs concurrent retriers without a new dependency).
-fn jitter(base: Duration, now: DateTime<Utc>) -> Duration {
-    let span = u64::try_from(base.as_nanos()).unwrap_or(u64::MAX);
-    if span == 0 {
+/// A new seed for each retry desyncs concurrent retriers.
+///
+/// Returns an offset below `base`, or zero when `base` is zero.
+fn jitter(base: Duration, seed: u128) -> Duration {
+    let Some(offset) = seed.checked_rem(base.as_nanos()) else {
         return Duration::ZERO;
-    }
-    let now_nanos = u64::from(now.timestamp_subsec_nanos());
-    Duration::from_nanos(now_nanos % span)
+    };
+    Duration::from_nanos(u64::try_from(offset).unwrap_or(u64::MAX))
 }
 
 /// Returns the larger of two server Retry-After hints, or the one that is present. Gives `None`
@@ -348,18 +382,18 @@ fn retry_delay(
     backoff: &BackoffPolicy,
     attempt: u32,
     server_hint: Option<Duration>,
-    now: DateTime<Utc>,
+    seed: u128,
 ) -> Duration {
     if let Some(hint) = server_hint {
         return hint.min(MAX_BACKOFF);
     }
-    let shift = attempt.saturating_sub(1).min(31);
-    #[allow(clippy::arithmetic_side_effects)] // shift <= 31, so 1u32 << shift never overflows
+    let shift = attempt.saturating_sub(1).min(MAX_BACKOFF_SHIFT);
+    #[allow(clippy::arithmetic_side_effects)] // the cap above keeps 1u32 << shift in range
     let factor = 1u32 << shift;
     backoff
         .base_delay
         .saturating_mul(factor)
-        .saturating_add(jitter(backoff.base_delay, now))
+        .saturating_add(jitter(backoff.base_delay, seed))
         .min(MAX_BACKOFF)
 }
 
@@ -385,31 +419,30 @@ fn execute_one_batch(
     now: DateTime<Utc>,
     calendar_id: &str,
     api_base: &str,
-    batch_endpoint: &str,
     chunk: &[(usize, &SyncOp)],
 ) -> Result<Vec<(usize, SyncOpResult)>, AppError> {
+    let batch_endpoint = batch_url(api_base)?;
     let mut pending: Vec<(usize, &SyncOp)> = chunk.to_vec();
     let mut done: Vec<(usize, SyncOpResult)> = Vec::with_capacity(chunk.len());
     let mut attempt: u32 = 0;
 
     loop {
         let (boundary, req_body) = encode_batch(api_base, calendar_id, &pending)?;
-        let content_type = format!("multipart/mixed; boundary={boundary}");
+        let content_type = format!("multipart/mixed; {BOUNDARY_PARAM}{boundary}");
+        let req_body = Bytes::from(req_body);
 
         let response = execute_authorized_raw(provider, backoff, now, &|token| {
             provider
                 .http()
-                .post(batch_endpoint)
+                .post(&batch_endpoint)
                 .bearer_auth(token)
                 .header(reqwest::header::CONTENT_TYPE, content_type.as_str())
                 .body(req_body.clone())
         })?;
 
         let status_u16 = response.status().as_u16();
-        if !response.status().is_success() {
-            return Err(AppError::CalendarSync(format!(
-                "Google batch request failed with HTTP {status_u16}"
-            )));
+        if !is_success_status(status_u16) {
+            return Err(http_failure(BatchScope::Request, status_u16));
         }
         let resp_content_type = response
             .headers()
@@ -454,7 +487,8 @@ fn execute_one_batch(
                 backoff.max_attempts
             )));
         }
-        let delay = retry_delay(backoff, attempt, hint, now);
+        let seed = uuid::Uuid::new_v4().as_u128();
+        let delay = retry_delay(backoff, attempt, hint, seed);
         log::info!(
             "google_http: batch retry — {} op(s) rate-limited, sleeping {}ms",
             next_pending.len(),
@@ -486,7 +520,6 @@ pub(crate) fn batch_sync_ops(
     // `slice::chunks` panics on 0; the cap is `BATCH_MAX_OPS`, but stay defensive.
     let batch_max = batch_max.max(1);
     let api_base = api_base_of(provider);
-    let batch_endpoint = batch_url(&api_base)?;
 
     let mut results: Vec<Option<SyncOpResult>> = Vec::new();
     results.resize_with(ops.len(), || None);
@@ -498,15 +531,9 @@ pub(crate) fn batch_sync_ops(
             .enumerate()
             .map(|(i, op)| (base_offset.saturating_add(i), op))
             .collect();
-        for (index, result) in execute_one_batch(
-            provider,
-            backoff,
-            now,
-            calendar_id,
-            &api_base,
-            &batch_endpoint,
-            &indexed,
-        )? {
+        for (index, result) in
+            execute_one_batch(provider, backoff, now, calendar_id, api_base, &indexed)?
+        {
             if let Some(slot) = results.get_mut(index) {
                 *slot = Some(result);
             }

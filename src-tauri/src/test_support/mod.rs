@@ -25,4 +25,4 @@ pub(crate) use seed::{schedule_with_window, seed_chunk, seed_schedule, seed_task
 pub(crate) use store::{
     default_config, default_schedule_id, make_scheduler_stack, test_store, test_store_with_config,
 };
-pub(crate) use time::{fixture_base, test_instant_now, test_now, utc};
+pub(crate) use time::{fixture_base, test_instant_now, test_now, utc, TestClock};

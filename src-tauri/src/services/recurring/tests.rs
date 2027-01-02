@@ -1,7 +1,7 @@
 // Copyright 2026 Aleksandr Iushmanov (@izeren)
 // SPDX-License-Identifier: Apache-2.0
 
-use chrono::{DateTime, Duration, NaiveTime, Utc, Weekday};
+use chrono::{DateTime, Duration, Utc, Weekday};
 use test_case::test_case;
 
 use super::{create_template, delete_template, get_orphaned_template_instances, update_template};
@@ -9,7 +9,7 @@ use crate::db::sqlite::SqliteStore;
 use crate::domain::cadence::Cadence;
 use crate::domain::enums::{ChunkStatus, Priority, TaskStatus};
 use crate::domain::inputs::{CreateTemplateInput, UpdateTemplateInput};
-use crate::domain::models::{AppConfig, Chunk, RecurringTemplate, Schedule, ScheduleWindow, Task};
+use crate::domain::models::{AppConfig, Chunk, RecurringTemplate, Task};
 use crate::error::AppError;
 use crate::test_support::{
     default_config, default_schedule_id, schedule_with_window, seed_chunk, seed_task,
@@ -19,8 +19,73 @@ use crate::traits::storage::{
     ChunkStore, ConfigStore, RecurringTemplateStore, ScheduleStore, TaskStore,
 };
 
-#[test_case("UTC", utc(2026, 6, 1, 14, 30) + Duration::seconds(45) => utc(2026, 6, 1, 0, 0) ; "utc strips the time of day")]
-#[test_case("Europe/Berlin", utc(2026, 6, 1, 0, 30) => utc(2026, 5, 31, 22, 0) ; "berlin floors to local midnight (prev-day utc)")]
+/// A window that fits every duration these tests use.
+const FULL_WINDOW_MIN: i64 = 120;
+/// A window too small for a 60-minute template.
+const TIGHT_WINDOW_MIN: i64 = 50;
+const DEFAULT_DURATION_MIN: i64 = 60;
+const PATCHED_DURATION_MIN: i64 = 90;
+const MULTI_PATCH_DURATION_MIN: i64 = 15;
+const DEADLINE_HORIZON_DAYS: i64 = 30;
+const CREATE_ANCHOR_OFFSET_SECS: i64 = 45;
+const UPDATE_ANCHOR_OFFSET_SECS: i64 = 30;
+const WEEKLY_DURATION_MIN: i64 = 45;
+const CRITICAL_DURATION_MIN: i64 = 30;
+const CUSTOM_DURATION_MIN: i64 = 75;
+const MONTHLY_DAY_OF_MONTH: u8 = 15;
+const CUSTOM_MONTH_DAY: u8 = 3;
+const PATCHED_MONTH_DAY: u8 = 20;
+const CADENCE_CHANGE_MONTH_DAY: u8 = 10;
+const MONTHLY_REPORT_DURATION_MIN: i64 = 90;
+const NEW_TITLE: &str = "New title";
+const NEW_DESC: &str = "New desc";
+const PATCHED_PRIORITY: Priority = Priority::Critical;
+const PATCHED_SCHEDULE_ID: &str = "sched-x";
+const PATCHED_LABELS: [&str; 2] = ["a", "b"];
+const MULTI_PATCH_TITLE: &str = "Multi";
+
+fn patched_labels() -> Vec<String> {
+    PATCHED_LABELS.map(str::to_owned).to_vec()
+}
+
+fn create_anchor_base() -> DateTime<Utc> {
+    utc(2026, 6, 1, 14, 30)
+}
+
+fn berlin_anchor() -> DateTime<Utc> {
+    utc(2026, 6, 1, 0, 30)
+}
+
+fn berlin_local_midnight() -> DateTime<Utc> {
+    utc(2026, 5, 31, 22, 0)
+}
+
+fn june_first() -> DateTime<Utc> {
+    utc(2026, 6, 1, 0, 0)
+}
+
+fn update_anchor_base() -> DateTime<Utc> {
+    utc(2026, 7, 1, 9, 15)
+}
+
+fn july_first() -> DateTime<Utc> {
+    utc(2026, 7, 1, 0, 0)
+}
+
+fn survival_start_date() -> DateTime<Utc> {
+    utc(2026, 7, 8, 0, 0)
+}
+
+fn patched_start_date() -> DateTime<Utc> {
+    utc(2026, 8, 1, 0, 0)
+}
+
+fn multi_patch_start_date() -> DateTime<Utc> {
+    utc(2026, 9, 1, 0, 0)
+}
+
+#[test_case("UTC", create_anchor_base() + Duration::seconds(CREATE_ANCHOR_OFFSET_SECS) => june_first() ; "utc strips the time of day")]
+#[test_case("Europe/Berlin", berlin_anchor() => berlin_local_midnight() ; "berlin floors to local midnight (prev-day utc)")]
 fn create_template_truncates_anchor(tz: &str, anchor: DateTime<Utc>) -> DateTime<Utc> {
     let store = test_store_with_config(AppConfig {
         timezone: tz.to_owned(),
@@ -34,23 +99,23 @@ fn create_template_truncates_anchor(tz: &str, anchor: DateTime<Utc>) -> DateTime
 }
 
 #[test_case(
-    "Weekly review", 45, Cadence::weekly(vec![Weekday::Mon, Weekday::Wed, Weekday::Fri]),
+    "Weekly review", WEEKLY_DURATION_MIN, Cadence::weekly(vec![Weekday::Mon, Weekday::Wed, Weekday::Fri]),
     None, None, None, None
     ; "weekly, optionals defaulted"
 )]
 #[test_case(
-    "Monthly report", 90, Cadence::monthly(15),
+    "Monthly report", MONTHLY_REPORT_DURATION_MIN, Cadence::monthly(MONTHLY_DAY_OF_MONTH),
     None, None, None, None
     ; "monthly, optionals defaulted"
 )]
 #[test_case(
-    "Critical review", 30, Cadence::weekly(vec![Weekday::Tue]),
+    "Critical review", CRITICAL_DURATION_MIN, Cadence::weekly(vec![Weekday::Tue]),
     Some(Priority::Critical), Some(vec!["fitness".to_owned(), "weekly".to_owned()]),
-    Some(utc(2026, 6, 1, 0, 0)), None
+    Some(june_first()), None
     ; "explicit priority, labels, start_date"
 )]
 #[test_case(
-    "Custom scheduled", 75, Cadence::monthly(3),
+    "Custom scheduled", CUSTOM_DURATION_MIN, Cadence::monthly(CUSTOM_MONTH_DAY),
     None, None, None, Some("custom-schedule".to_owned())
     ; "explicit schedule_id"
 )]
@@ -68,7 +133,7 @@ fn create_template_persists_fields_and_applies_defaults(
     let store = test_store_with_config(default_config());
     if let Some(id) = &schedule_id {
         store
-            .create_schedule(&schedule_with_window(id, 120))
+            .create_schedule(&schedule_with_window(id, FULL_WINDOW_MIN))
             .expect("seed schedule");
     }
 
@@ -118,14 +183,14 @@ fn create_template_zero_duration_rejected() {
 fn create_template_rejects_duration_exceeding_largest_window() {
     let store = test_store_with_config(default_config());
     store
-        .create_schedule(&schedule_with_window("tiny-sched-tmpl", 50))
+        .create_schedule(&schedule_with_window("tiny-sched-tmpl", TIGHT_WINDOW_MIN))
         .expect("seed schedule");
     let mut input = CreateTemplateInput::test_default();
-    input.duration_minutes = 60;
+    input.duration_minutes = DEFAULT_DURATION_MIN;
     input.schedule_id = Some("tiny-sched-tmpl".to_owned());
     let result = create_template(&store, input, test_now());
     assert!(
-        matches!(result, Err(crate::error::AppError::Validation(_))),
+        matches!(result, Err(AppError::Validation(_))),
         "expected Validation error, got: {result:?}"
     );
 }
@@ -137,13 +202,13 @@ fn create_template_bogus_explicit_schedule_id_returns_not_found() {
     input.schedule_id = Some("nonexistent-schedule".to_owned());
     let result = create_template(&store, input, test_now());
     assert!(
-        matches!(result, Err(crate::error::AppError::NotFound { .. })),
+        matches!(result, Err(AppError::NotFound { .. })),
         "expected NotFound for bogus schedule_id, got: {result:?}"
     );
 }
 
-#[test_case("UTC", utc(2026, 7, 1, 9, 15) + Duration::seconds(30) => utc(2026, 7, 1, 0, 0) ; "utc strips the time of day")]
-#[test_case("Europe/Berlin", utc(2026, 6, 1, 0, 30) => utc(2026, 5, 31, 22, 0) ; "berlin floors to local midnight (prev-day utc)")]
+#[test_case("UTC", update_anchor_base() + Duration::seconds(UPDATE_ANCHOR_OFFSET_SECS) => july_first() ; "utc strips the time of day")]
+#[test_case("Europe/Berlin", berlin_anchor() => berlin_local_midnight() ; "berlin floors to local midnight (prev-day utc)")]
 fn update_template_truncates_anchor(tz: &str, anchor: DateTime<Utc>) -> DateTime<Utc> {
     let store = test_store_with_config(AppConfig {
         timezone: tz.to_owned(),
@@ -202,44 +267,44 @@ fn update_template_zero_duration_rejected() {
 // Comparing the whole struct (minus the always-bumped `updated_at`) proves
 // patch independence.
 #[test_case(
-    UpdateTemplateInput { title: Some("New title".to_owned()), ..UpdateTemplateInput::default() },
-    (|t: &mut RecurringTemplate| t.title = "New title".to_owned()) as fn(&mut RecurringTemplate)
+    UpdateTemplateInput { title: Some(NEW_TITLE.to_owned()), ..UpdateTemplateInput::default() },
+    (|t: &mut RecurringTemplate| t.title = NEW_TITLE.to_owned()) as fn(&mut RecurringTemplate)
     ; "title"
 )]
 #[test_case(
     UpdateTemplateInput {
-        description: Some(Some("New desc".to_owned())),
+        description: Some(Some(NEW_DESC.to_owned())),
         ..UpdateTemplateInput::default()
     },
-    (|t| t.description = Some("New desc".to_owned())) as fn(&mut RecurringTemplate)
+    (|t| t.description = Some(NEW_DESC.to_owned())) as fn(&mut RecurringTemplate)
     ; "description"
 )]
 #[test_case(
-    UpdateTemplateInput { duration_minutes: Some(120), ..UpdateTemplateInput::default() },
-    (|t| t.duration_minutes = 120) as fn(&mut RecurringTemplate)
+    UpdateTemplateInput { duration_minutes: Some(PATCHED_DURATION_MIN), ..UpdateTemplateInput::default() },
+    (|t| t.duration_minutes = PATCHED_DURATION_MIN) as fn(&mut RecurringTemplate)
     ; "duration"
 )]
 #[test_case(
-    UpdateTemplateInput { priority: Some(Priority::Critical), ..UpdateTemplateInput::default() },
-    (|t| t.priority = Priority::Critical) as fn(&mut RecurringTemplate)
+    UpdateTemplateInput { priority: Some(PATCHED_PRIORITY), ..UpdateTemplateInput::default() },
+    (|t| t.priority = PATCHED_PRIORITY) as fn(&mut RecurringTemplate)
     ; "priority"
 )]
 #[test_case(
-    UpdateTemplateInput { schedule_id: Some("sched-x".to_owned()), ..UpdateTemplateInput::default() },
-    (|t| t.schedule_id = "sched-x".to_owned()) as fn(&mut RecurringTemplate)
+    UpdateTemplateInput { schedule_id: Some(PATCHED_SCHEDULE_ID.to_owned()), ..UpdateTemplateInput::default() },
+    (|t| t.schedule_id = PATCHED_SCHEDULE_ID.to_owned()) as fn(&mut RecurringTemplate)
     ; "schedule_id"
 )]
 #[test_case(
-    UpdateTemplateInput { cadence: Some(Cadence::monthly(20)), ..UpdateTemplateInput::default() },
-    (|t| t.cadence = Cadence::monthly(20)) as fn(&mut RecurringTemplate)
+    UpdateTemplateInput { cadence: Some(Cadence::monthly(PATCHED_MONTH_DAY)), ..UpdateTemplateInput::default() },
+    (|t| t.cadence = Cadence::monthly(PATCHED_MONTH_DAY)) as fn(&mut RecurringTemplate)
     ; "cadence"
 )]
 #[test_case(
     UpdateTemplateInput {
-        labels: Some(vec!["a".to_owned(), "b".to_owned()]),
+        labels: Some(patched_labels()),
         ..UpdateTemplateInput::default()
     },
-    (|t| t.labels = vec!["a".to_owned(), "b".to_owned()]) as fn(&mut RecurringTemplate)
+    (|t| t.labels = patched_labels()) as fn(&mut RecurringTemplate)
     ; "labels"
 )]
 #[test_case(
@@ -248,21 +313,21 @@ fn update_template_zero_duration_rejected() {
     ; "is_active deactivates"
 )]
 #[test_case(
-    UpdateTemplateInput { start_date: Some(utc(2026, 8, 1, 0, 0)), ..UpdateTemplateInput::default() },
-    (|t| t.start_date = utc(2026, 8, 1, 0, 0)) as fn(&mut RecurringTemplate)
+    UpdateTemplateInput { start_date: Some(patched_start_date()), ..UpdateTemplateInput::default() },
+    (|t| t.start_date = patched_start_date()) as fn(&mut RecurringTemplate)
     ; "start_date"
 )]
 #[test_case(
     UpdateTemplateInput {
-        title: Some("Multi".to_owned()),
-        duration_minutes: Some(15),
-        start_date: Some(utc(2026, 9, 1, 0, 0)),
+        title: Some(MULTI_PATCH_TITLE.to_owned()),
+        duration_minutes: Some(MULTI_PATCH_DURATION_MIN),
+        start_date: Some(multi_patch_start_date()),
         ..UpdateTemplateInput::default()
     },
     (|t| {
-        t.title = "Multi".to_owned();
-        t.duration_minutes = 15;
-        t.start_date = utc(2026, 9, 1, 0, 0);
+        t.title = MULTI_PATCH_TITLE.to_owned();
+        t.duration_minutes = MULTI_PATCH_DURATION_MIN;
+        t.start_date = multi_patch_start_date();
     }) as fn(&mut RecurringTemplate)
     ; "multiple fields at once"
 )]
@@ -272,25 +337,14 @@ fn update_template_patches_field(input: UpdateTemplateInput, patch: fn(&mut Recu
     let store = test_store_with_config(default_config());
     // Needs a window ≥ template duration (60 min default) to pass capacity check.
     store
-        .create_schedule(&Schedule {
-            name: "Schedule X".to_owned(),
-            windows: vec![ScheduleWindow {
-                id: "sched-x-win".to_owned(),
-                schedule_id: "sched-x".to_owned(),
-                day_of_week: Weekday::Mon,
-                start_time: NaiveTime::from_hms_opt(18, 0, 0).expect("valid time"),
-                end_time: NaiveTime::from_hms_opt(20, 0, 0).expect("valid time"),
-            }],
-            ..Schedule::test_default().with_id("sched-x")
-        })
+        .create_schedule(&schedule_with_window(PATCHED_SCHEDULE_ID, FULL_WINDOW_MIN))
         .expect("seed sched-x");
     let seeded = RecurringTemplate::test_default()
         .with_id("tmpl-all")
         .with_cadence(Cadence::weekly(vec![Weekday::Mon]));
     seed_template(&store, &seeded);
 
-    // Expected = the seeded template with exactly the patched field changed.
-    let mut expected = seeded.clone();
+    let mut expected = seeded;
     patch(&mut expected);
 
     let result = update_template(&store, "tmpl-all", input, test_now()).expect("should succeed");
@@ -329,10 +383,10 @@ fn update_template_sets_last_mutation() {
 fn update_template_rejects_schedule_reassignment_to_smaller_schedule() {
     let store = test_store_with_config(default_config());
     store
-        .create_schedule(&schedule_with_window("big-sched-tmpl", 120))
+        .create_schedule(&schedule_with_window("big-sched-tmpl", FULL_WINDOW_MIN))
         .expect("seed big schedule");
     store
-        .create_schedule(&schedule_with_window("small-sched-tmpl", 50))
+        .create_schedule(&schedule_with_window("small-sched-tmpl", TIGHT_WINDOW_MIN))
         .expect("seed small schedule");
 
     seed_template(
@@ -349,7 +403,7 @@ fn update_template_rejects_schedule_reassignment_to_smaller_schedule() {
     };
     let result = update_template(&store, "tmpl-reassign", input, test_now());
     assert!(
-        matches!(result, Err(crate::error::AppError::Validation(_))),
+        matches!(result, Err(AppError::Validation(_))),
         "expected Validation error for reassignment to smaller schedule, got: {result:?}"
     );
 }
@@ -365,27 +419,24 @@ fn update_template_accepts_cadence_change_when_duration_still_fits() {
     );
     // default-schedule-id is auto-created with 300-min window → duration=60 fits
     let input = UpdateTemplateInput {
-        cadence: Some(Cadence::monthly(15)),
+        cadence: Some(Cadence::monthly(MONTHLY_DAY_OF_MONTH)),
         ..UpdateTemplateInput::default()
     };
     let result = update_template(&store, "tmpl-cadence", input, test_now());
-    assert!(
-        result.is_ok(),
-        "cadence change on fitting template must succeed: {result:?}"
-    );
-    assert_eq!(result.unwrap().cadence, Cadence::monthly(15));
+    let updated = result.expect("cadence change on fitting template must succeed");
+    assert_eq!(updated.cadence, Cadence::monthly(MONTHLY_DAY_OF_MONTH));
 }
 
 #[test]
 fn update_template_rejects_reactivation_when_oversized() {
     let store = test_store_with_config(default_config());
     store
-        .create_schedule(&schedule_with_window("tight-sched", 50))
+        .create_schedule(&schedule_with_window("tight-sched", TIGHT_WINDOW_MIN))
         .expect("seed schedule");
     // Must bypass the service capacity check, so seed directly at store level.
     let tmpl = RecurringTemplate {
         id: "tmpl-inactive".to_owned(),
-        duration_minutes: 60,
+        duration_minutes: DEFAULT_DURATION_MIN,
         schedule_id: "tight-sched".to_owned(),
         is_active: false,
         ..RecurringTemplate::test_default()
@@ -400,7 +451,7 @@ fn update_template_rejects_reactivation_when_oversized() {
     };
     let result = update_template(&store, "tmpl-inactive", input, test_now());
     assert!(
-        matches!(result, Err(crate::error::AppError::Validation(_))),
+        matches!(result, Err(AppError::Validation(_))),
         "expected Validation error on reactivation of oversized template, got: {result:?}"
     );
 }
@@ -420,7 +471,7 @@ fn update_template_bogus_schedule_reassignment_returns_not_found() {
     };
     let result = update_template(&store, "tmpl-bogus-sched", input, test_now());
     assert!(
-        matches!(result, Err(crate::error::AppError::NotFound { .. })),
+        matches!(result, Err(AppError::NotFound { .. })),
         "expected NotFound for bogus schedule reassignment, got: {result:?}"
     );
 }
@@ -503,7 +554,7 @@ fn delete_template_sets_last_mutation() {
 // A virtual "next" instance is returned only for an active template with no
 // OPEN (pending/scheduled) instance; closed instances don't suppress it.
 #[test_case(true, Cadence::weekly(vec![Weekday::Mon]), None => 1 ; "active, no instances")]
-#[test_case(true, Cadence::monthly(15), None => 1 ; "active monthly, no instances")]
+#[test_case(true, Cadence::monthly(MONTHLY_DAY_OF_MONTH), None => 1 ; "active monthly, no instances")]
 #[test_case(true, Cadence::weekly(vec![Weekday::Mon]), Some(TaskStatus::Completed) => 1 ; "active, only a closed instance")]
 #[test_case(true, Cadence::weekly(vec![Weekday::Mon]), Some(TaskStatus::Pending) => 0 ; "active, an open instance")]
 #[test_case(true, Cadence::weekly(vec![Weekday::Mon]), Some(TaskStatus::Scheduled) => 0 ; "active, a scheduled instance")]
@@ -547,10 +598,10 @@ fn orphaned_template_with_no_instances_returns_virtual_task() {
     let virtual_task = &result[0];
     assert_eq!(virtual_task.id, "virtual-tmpl-b");
     assert_eq!(virtual_task.title, "Test template");
-    assert_eq!(virtual_task.duration_minutes, 60);
+    assert_eq!(virtual_task.duration_minutes, DEFAULT_DURATION_MIN);
     assert_eq!(virtual_task.status, TaskStatus::Pending);
     assert!(virtual_task.no_split);
-    assert_eq!(virtual_task.min_chunk_minutes, 60);
+    assert_eq!(virtual_task.min_chunk_minutes, DEFAULT_DURATION_MIN);
     assert_eq!(
         virtual_task.recurring_template_id,
         Some("tmpl-b".to_owned())
@@ -575,17 +626,17 @@ fn orphaned_no_templates_returns_empty() {
     ; "non-cadence edit keeps open instance"
 )]
 #[test_case(
-    UpdateTemplateInput { cadence: Some(Cadence::monthly(10)), ..UpdateTemplateInput::default() },
+    UpdateTemplateInput { cadence: Some(Cadence::monthly(CADENCE_CHANGE_MONTH_DAY)), ..UpdateTemplateInput::default() },
     TaskStatus::Pending, false, false
     ; "cadence change deletes open unpinned future instance"
 )]
 #[test_case(
-    UpdateTemplateInput { cadence: Some(Cadence::monthly(10)), ..UpdateTemplateInput::default() },
+    UpdateTemplateInput { cadence: Some(Cadence::monthly(CADENCE_CHANGE_MONTH_DAY)), ..UpdateTemplateInput::default() },
     TaskStatus::Scheduled, true, true
     ; "cadence change keeps pinned instance"
 )]
 #[test_case(
-    UpdateTemplateInput { cadence: Some(Cadence::monthly(10)), ..UpdateTemplateInput::default() },
+    UpdateTemplateInput { cadence: Some(Cadence::monthly(CADENCE_CHANGE_MONTH_DAY)), ..UpdateTemplateInput::default() },
     TaskStatus::Completed, false, true
     ; "cadence change keeps closed instance"
 )]
@@ -598,7 +649,7 @@ fn orphaned_no_templates_returns_empty() {
     ; "equal cadence update keeps open instance"
 )]
 #[test_case(
-    UpdateTemplateInput { start_date: Some(utc(2026, 7, 8, 0, 0)), ..UpdateTemplateInput::default() },
+    UpdateTemplateInput { start_date: Some(survival_start_date()), ..UpdateTemplateInput::default() },
     TaskStatus::Pending, false, false
     ; "start_date change deletes open unpinned future instance"
 )]
@@ -624,7 +675,7 @@ fn update_template_instance_survival(
             .with_template("tmpl-surv")
             .with_status(status)
             .with_pinned(is_pinned)
-            .with_deadline(test_now() + Duration::days(30)),
+            .with_deadline(test_now() + Duration::days(DEADLINE_HORIZON_DAYS)),
     );
     seed_chunk(
         &store,
@@ -667,7 +718,7 @@ fn update_template_cadence_change_preserves_overdue_instance() {
     );
 
     let input = UpdateTemplateInput {
-        cadence: Some(Cadence::monthly(10)),
+        cadence: Some(Cadence::monthly(CADENCE_CHANGE_MONTH_DAY)),
         ..UpdateTemplateInput::default()
     };
     update_template(&store, "tmpl-ovd", input, test_now()).expect("should succeed");

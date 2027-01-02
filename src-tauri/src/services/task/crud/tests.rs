@@ -1,9 +1,7 @@
 // Copyright 2026 Aleksandr Iushmanov (@izeren)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tests for task CRUD (child module of `services::task::crud`).
-
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use test_case::test_case;
 
 use super::{create_task, delete_task, get_task, update_task};
@@ -16,6 +14,74 @@ use crate::test_support::{
     default_schedule_id, schedule_with_window, seed_chunk, seed_task, test_now, test_store, utc,
 };
 use crate::traits::storage::{ChunkStore, ScheduleStore, Store, TaskStore};
+
+fn recurring_start() -> DateTime<Utc> {
+    utc(2026, 3, 2, 0, 0)
+}
+
+fn recurring_mid_window() -> DateTime<Utc> {
+    utc(2026, 3, 5, 12, 0)
+}
+
+fn recurring_expiry() -> DateTime<Utc> {
+    utc(2026, 3, 9, 23, 59)
+}
+
+fn recurring_first_deadline() -> DateTime<Utc> {
+    utc(2026, 3, 2, 23, 59)
+}
+
+fn recurring_day_after_start() -> DateTime<Utc> {
+    recurring_start() + Duration::days(1)
+}
+
+fn recurring_before_start() -> DateTime<Utc> {
+    recurring_start() - Duration::days(1)
+}
+
+fn recurring_after_expiry() -> DateTime<Utc> {
+    recurring_expiry() + Duration::days(1)
+}
+
+fn window_start() -> DateTime<Utc> {
+    utc(2026, 6, 1, 0, 0)
+}
+
+fn window_end() -> DateTime<Utc> {
+    utc(2026, 6, 10, 0, 0)
+}
+
+fn after_window_end() -> DateTime<Utc> {
+    utc(2026, 6, 15, 0, 0)
+}
+
+fn before_window_start() -> DateTime<Utc> {
+    utc(2026, 5, 1, 0, 0)
+}
+
+fn early_date() -> DateTime<Utc> {
+    utc(2026, 1, 1, 0, 0)
+}
+
+fn late_date() -> DateTime<Utc> {
+    utc(2026, 9, 1, 0, 0)
+}
+
+const DEFAULT_MIN_CHUNK_MINUTES: i64 = 30;
+const TEST_DURATION_MINUTES: i64 = 60;
+const WINDOW_FITS_MIN_CHUNK_MINUTES: i64 = 60;
+const MIN_CHUNK_OVERRIDE_MINUTES: i64 = 60;
+const LONG_DURATION_MINUTES: i64 = 120;
+const TINY_WINDOW_MINUTES: i64 = 25;
+const SHORT_DURATION_MINUTES: i64 = 25;
+const SMALL_WINDOW_MINUTES: i64 = 50;
+const MICRO_WINDOW_MINUTES: i64 = 19;
+const BELOW_MIN_CHUNK_MINUTES: i64 = 20;
+const BELOW_LOGGED_FLOOR_MINUTES: i64 = 29;
+
+fn stamp_now() -> DateTime<Utc> {
+    utc(2026, 5, 15, 10, 0)
+}
 
 fn valid_create_input() -> CreateTaskInput {
     CreateTaskInput {
@@ -30,11 +96,8 @@ fn empty_update_input() -> UpdateTaskInput {
 }
 
 /// Shared by tests that only check the transition succeeded, not side effects.
-fn assert_status_transition_succeeds(
-    store: &dyn Store,
-    mut input: UpdateTaskInput,
-    target: TaskStatus,
-) -> Task {
+fn assert_status_transition_succeeds(store: &dyn Store, target: TaskStatus) -> Task {
+    let mut input = empty_update_input();
     input.status = Some(target);
     let updated =
         update_task(store, "task-1", input, test_now()).expect("transition should succeed");
@@ -50,11 +113,11 @@ fn create_task_happy_path() {
 
     assert_eq!(task.title, "Read a book");
     assert_eq!(task.description, Some("Chapter 1".to_owned()));
-    assert_eq!(task.duration_minutes, 60);
+    assert_eq!(task.duration_minutes, TEST_DURATION_MINUTES);
     assert_eq!(task.time_logged_minutes, 0);
     assert_eq!(task.priority, Priority::Medium);
     assert_eq!(task.status, TaskStatus::Pending);
-    assert_eq!(task.min_chunk_minutes, 30);
+    assert_eq!(task.min_chunk_minutes, DEFAULT_MIN_CHUNK_MINUTES);
     assert!(!task.no_split);
     assert_eq!(task.labels, [] as [String; 0]);
     assert!(task.recurring_template_id.is_none());
@@ -63,12 +126,12 @@ fn create_task_happy_path() {
     assert!(store.get_task(&task.id).unwrap().is_some());
 }
 
-#[test_case(20, Some(30), true  ; "duration below min_chunk")]
-#[test_case(30, Some(30), true  ; "duration equals min_chunk")]
-#[test_case(60, Some(30), false ; "duration above min_chunk")]
-#[test_case(25, None,     true  ; "duration below default min_chunk")]
-#[test_case(30, None,     true  ; "duration equals default min_chunk")]
-#[test_case(60, None,     false ; "duration above default min_chunk")]
+#[test_case(BELOW_MIN_CHUNK_MINUTES, Some(DEFAULT_MIN_CHUNK_MINUTES), true  ; "duration below min_chunk")]
+#[test_case(DEFAULT_MIN_CHUNK_MINUTES, Some(DEFAULT_MIN_CHUNK_MINUTES), true  ; "duration equals min_chunk")]
+#[test_case(TEST_DURATION_MINUTES, Some(DEFAULT_MIN_CHUNK_MINUTES), false ; "duration above min_chunk")]
+#[test_case(SHORT_DURATION_MINUTES, None,     true  ; "duration below default min_chunk")]
+#[test_case(DEFAULT_MIN_CHUNK_MINUTES, None,     true  ; "duration equals default min_chunk")]
+#[test_case(TEST_DURATION_MINUTES, None,     false ; "duration above default min_chunk")]
 fn create_task_auto_no_split(duration: i64, min_chunk: Option<i64>, expected_no_split: bool) {
     let store = test_store();
     let mut input = valid_create_input();
@@ -83,8 +146,8 @@ fn create_task_auto_no_split(duration: i64, min_chunk: Option<i64>, expected_no_
 fn create_task_no_auto_no_split_respects_true() {
     let store = test_store();
     let mut input = valid_create_input();
-    input.duration_minutes = 120;
-    input.min_chunk_minutes = Some(30);
+    input.duration_minutes = LONG_DURATION_MINUTES;
+    input.min_chunk_minutes = Some(DEFAULT_MIN_CHUNK_MINUTES);
     input.no_split = Some(true);
     let task = create_task(&store, input, test_now()).expect("should succeed");
     assert!(task.no_split);
@@ -112,7 +175,10 @@ fn create_task_with_explicit_schedule() {
     let store = test_store();
     // Needs a window ≥ min_chunk (30 min default) for the splittable task.
     store
-        .create_schedule(&schedule_with_window("my-custom-schedule", 60))
+        .create_schedule(&schedule_with_window(
+            "my-custom-schedule",
+            WINDOW_FITS_MIN_CHUNK_MINUTES,
+        ))
         .expect("seed schedule");
     let mut input = valid_create_input();
     input.schedule_id = Some("my-custom-schedule".to_owned());
@@ -142,12 +208,12 @@ fn create_task_with_status_backlog() {
 fn create_task_rejects_splittable_min_chunk_exceeds_largest_window() {
     let store = test_store();
     store
-        .create_schedule(&schedule_with_window("tiny-sched", 25))
+        .create_schedule(&schedule_with_window("tiny-sched", TINY_WINDOW_MINUTES))
         .expect("seed schedule");
     let mut input = valid_create_input();
     input.schedule_id = Some("tiny-sched".to_owned());
-    input.min_chunk_minutes = Some(30);
-    input.duration_minutes = 120;
+    input.min_chunk_minutes = Some(DEFAULT_MIN_CHUNK_MINUTES);
+    input.duration_minutes = LONG_DURATION_MINUTES;
     let result = create_task(&store, input, test_now());
     assert!(
         matches!(result, Err(AppError::Validation(_))),
@@ -159,11 +225,11 @@ fn create_task_rejects_splittable_min_chunk_exceeds_largest_window() {
 fn create_task_rejects_no_split_duration_exceeds_largest_window() {
     let store = test_store();
     store
-        .create_schedule(&schedule_with_window("small-sched", 50))
+        .create_schedule(&schedule_with_window("small-sched", SMALL_WINDOW_MINUTES))
         .expect("seed schedule");
     let mut input = valid_create_input();
     input.schedule_id = Some("small-sched".to_owned());
-    input.duration_minutes = 60;
+    input.duration_minutes = TEST_DURATION_MINUTES;
     input.no_split = Some(true);
     let result = create_task(&store, input, test_now());
     assert!(
@@ -177,12 +243,12 @@ fn create_task_rejects_auto_no_split_duration_exceeds_largest_window() {
     let store = test_store();
     // Auto-no-split applies when duration is at most min_chunk.
     store
-        .create_schedule(&schedule_with_window("micro-sched", 19))
+        .create_schedule(&schedule_with_window("micro-sched", MICRO_WINDOW_MINUTES))
         .expect("seed schedule");
     let mut input = valid_create_input();
     input.schedule_id = Some("micro-sched".to_owned());
-    input.duration_minutes = 20;
-    input.min_chunk_minutes = Some(30);
+    input.duration_minutes = BELOW_MIN_CHUNK_MINUTES;
+    input.min_chunk_minutes = Some(DEFAULT_MIN_CHUNK_MINUTES);
     input.no_split = Some(false);
     let result = create_task(&store, input, test_now());
     assert!(
@@ -248,11 +314,11 @@ fn update_task_happy_path() {
 fn update_task_duration_floor() {
     let store = test_store();
     let mut task = make_task("task-1");
-    task.time_logged_minutes = 30;
+    task.time_logged_minutes = DEFAULT_MIN_CHUNK_MINUTES;
     seed_task(&store, &task);
 
     let mut input = empty_update_input();
-    input.duration_minutes = Some(29); // less than time_logged_minutes
+    input.duration_minutes = Some(BELOW_LOGGED_FLOOR_MINUTES);
 
     let result = update_task(&store, "task-1", input, test_now());
     assert!(
@@ -265,14 +331,14 @@ fn update_task_duration_floor() {
 fn update_task_duration_floor_exact() {
     let store = test_store();
     let mut task = make_task("task-1");
-    task.time_logged_minutes = 30;
+    task.time_logged_minutes = DEFAULT_MIN_CHUNK_MINUTES;
     seed_task(&store, &task);
 
     let mut input = empty_update_input();
-    input.duration_minutes = Some(30); // exactly equal — should be OK
+    input.duration_minutes = Some(DEFAULT_MIN_CHUNK_MINUTES);
 
     let updated = update_task(&store, "task-1", input, test_now()).expect("should succeed");
-    assert_eq!(updated.duration_minutes, 30);
+    assert_eq!(updated.duration_minutes, DEFAULT_MIN_CHUNK_MINUTES);
 }
 
 #[test]
@@ -304,7 +370,7 @@ fn update_task_clear_description() {
     seed_task(&store, &original);
 
     let mut input = empty_update_input();
-    input.description = Some(None); // clear the description
+    input.description = Some(None);
 
     let updated = update_task(&store, "task-1", input, test_now()).expect("should succeed");
     assert_eq!(updated.description, None);
@@ -328,7 +394,7 @@ fn update_task_validation_error() {
     seed_task(&store, &original);
 
     let mut input = empty_update_input();
-    input.duration_minutes = Some(0); // invalid
+    input.duration_minutes = Some(0);
 
     let result = update_task(&store, "task-1", input, test_now());
     assert!(
@@ -341,20 +407,20 @@ fn update_task_validation_error() {
 fn update_task_rejects_raising_min_chunk_beyond_largest_window() {
     let store = test_store();
     store
-        .create_schedule(&schedule_with_window("sched-50", 50))
+        .create_schedule(&schedule_with_window("sched-small", SMALL_WINDOW_MINUTES))
         .expect("seed schedule");
     let task = Task {
         id: "task-cap1".to_owned(),
-        duration_minutes: 120,
-        min_chunk_minutes: 30,
+        duration_minutes: LONG_DURATION_MINUTES,
+        min_chunk_minutes: DEFAULT_MIN_CHUNK_MINUTES,
         no_split: false,
-        schedule_id: "sched-50".to_owned(),
+        schedule_id: "sched-small".to_owned(),
         ..Task::test_default()
     };
     store.create_task(&task).expect("seed task");
 
     let mut input = empty_update_input();
-    input.min_chunk_minutes = Some(60);
+    input.min_chunk_minutes = Some(MIN_CHUNK_OVERRIDE_MINUTES);
     let result = update_task(&store, "task-cap1", input, test_now());
     assert!(
         matches!(result, Err(AppError::Validation(_))),
@@ -366,16 +432,16 @@ fn update_task_rejects_raising_min_chunk_beyond_largest_window() {
 fn update_task_rejects_schedule_reassignment_that_makes_task_unfit() {
     let store = test_store();
     store
-        .create_schedule(&schedule_with_window("big-sched", 120))
+        .create_schedule(&schedule_with_window("big-sched", LONG_DURATION_MINUTES))
         .expect("seed big-sched");
     store
-        .create_schedule(&schedule_with_window("small-sched", 25))
+        .create_schedule(&schedule_with_window("small-sched", TINY_WINDOW_MINUTES))
         .expect("seed small-sched");
 
     let task = Task {
         id: "task-cap2".to_owned(),
-        duration_minutes: 120,
-        min_chunk_minutes: 30,
+        duration_minutes: LONG_DURATION_MINUTES,
+        min_chunk_minutes: DEFAULT_MIN_CHUNK_MINUTES,
         no_split: false,
         schedule_id: "big-sched".to_owned(),
         ..Task::test_default()
@@ -395,14 +461,14 @@ fn update_task_rejects_schedule_reassignment_that_makes_task_unfit() {
 fn update_task_rejects_no_split_toggle_when_duration_does_not_fit() {
     let store = test_store();
     store
-        .create_schedule(&schedule_with_window("sched-50b", 50))
+        .create_schedule(&schedule_with_window("sched-small-b", SMALL_WINDOW_MINUTES))
         .expect("seed schedule");
     let task = Task {
         id: "task-cap3".to_owned(),
-        duration_minutes: 60,
-        min_chunk_minutes: 30,
+        duration_minutes: TEST_DURATION_MINUTES,
+        min_chunk_minutes: DEFAULT_MIN_CHUNK_MINUTES,
         no_split: false,
-        schedule_id: "sched-50b".to_owned(),
+        schedule_id: "sched-small-b".to_owned(),
         ..Task::test_default()
     };
     store.create_task(&task).expect("seed task");
@@ -427,8 +493,8 @@ fn update_task_terminal_task_cosmetic_edit_skips_capacity_validation(status: Tas
     let task = Task {
         id: "task-done".to_owned(),
         status,
-        duration_minutes: 60,
-        min_chunk_minutes: 30,
+        duration_minutes: TEST_DURATION_MINUTES,
+        min_chunk_minutes: DEFAULT_MIN_CHUNK_MINUTES,
         no_split: false,
         schedule_id: "zero-win-sched".to_owned(),
         ..Task::test_default()
@@ -485,10 +551,10 @@ fn update_task_bogus_schedule_reassignment_returns_not_found() {
 fn recurring_instance(id: &str) -> Task {
     let base = make_task(id)
         .with_template("tmpl-x")
-        .with_deadline(utc(2026, 3, 2, 23, 59))
-        .with_expire_at(utc(2026, 3, 9, 23, 59));
+        .with_deadline(recurring_first_deadline())
+        .with_expire_at(recurring_expiry());
     Task {
-        start_date: Some(utc(2026, 3, 2, 0, 0)),
+        start_date: Some(recurring_start()),
         ..base
     }
 }
@@ -499,7 +565,7 @@ fn update_task_rejects_start_date_change_on_recurring_instance() {
     seed_task(&store, &recurring_instance("inst-1"));
 
     let mut input = empty_update_input();
-    input.start_date = Some(Some(utc(2026, 3, 3, 0, 0))); // different from anchor
+    input.start_date = Some(Some(recurring_day_after_start()));
 
     let result = update_task(&store, "inst-1", input, test_now());
     assert!(
@@ -516,18 +582,18 @@ fn update_task_allows_unchanged_start_date_on_recurring_instance() {
     seed_task(&store, &recurring_instance("inst-1"));
 
     let mut input = empty_update_input();
-    input.start_date = Some(Some(utc(2026, 3, 2, 0, 0))); // identical to anchor
+    input.start_date = Some(Some(recurring_start()));
     input.title = Some("Renamed".to_owned());
 
     let updated = update_task(&store, "inst-1", input, test_now()).expect("no-op start allowed");
     assert_eq!(updated.title, "Renamed");
 }
 
-#[test_case(utc(2026, 3, 1, 0, 0),   false ; "before start rejected")]
-#[test_case(utc(2026, 3, 2, 0, 0),   true  ; "exactly start allowed")]
-#[test_case(utc(2026, 3, 5, 12, 0),  true  ; "within window allowed")]
-#[test_case(utc(2026, 3, 9, 23, 59), true  ; "exactly expiry allowed")]
-#[test_case(utc(2026, 3, 10, 0, 0),  false ; "after expiry rejected")]
+#[test_case(recurring_before_start(), false ; "before start rejected")]
+#[test_case(recurring_start(),   true  ; "exactly start allowed")]
+#[test_case(recurring_mid_window(),  true  ; "within window allowed")]
+#[test_case(recurring_expiry(), true  ; "exactly expiry allowed")]
+#[test_case(recurring_after_expiry(), false ; "after expiry rejected")]
 fn update_task_recurring_instance_deadline_bounds(deadline: DateTime<Utc>, ok: bool) {
     let store = test_store();
     seed_task(&store, &recurring_instance("inst-1"));
@@ -550,12 +616,12 @@ fn update_task_allows_timing_changes_on_non_recurring_task() {
     seed_task(&store, &make_task("task-1"));
 
     let mut input = empty_update_input();
-    input.start_date = Some(Some(utc(2026, 1, 1, 0, 0)));
-    input.deadline = Some(utc(2026, 9, 1, 0, 0));
+    input.start_date = Some(Some(early_date()));
+    input.deadline = Some(late_date());
 
     let updated = update_task(&store, "task-1", input, test_now()).expect("free timing edit");
-    assert_eq!(updated.start_date, Some(utc(2026, 1, 1, 0, 0)));
-    assert_eq!(updated.deadline, Some(utc(2026, 9, 1, 0, 0)));
+    assert_eq!(updated.start_date, Some(early_date()));
+    assert_eq!(updated.deadline, Some(late_date()));
 }
 
 #[test_case(TaskStatus::Backlog, TaskStatus::Pending, true  ; "backlog to pending allowed")]
@@ -597,18 +663,18 @@ fn update_task_scheduled_to_backlog_deletes_auto_chunks_only() {
 
     seed_chunk(
         &store,
-        &make_scheduled_chunk("chunk-auto", "task-1", 30).with_fixed(false),
+        &make_scheduled_chunk("chunk-auto", "task-1", DEFAULT_MIN_CHUNK_MINUTES).with_fixed(false),
     );
     seed_chunk(
         &store,
-        &make_scheduled_chunk("chunk-fixed", "task-1", 30).with_fixed(true),
+        &make_scheduled_chunk("chunk-fixed", "task-1", DEFAULT_MIN_CHUNK_MINUTES).with_fixed(true),
     );
     seed_chunk(
         &store,
-        &make_completed_chunk("chunk-completed", "task-1", 30),
+        &make_completed_chunk("chunk-completed", "task-1", DEFAULT_MIN_CHUNK_MINUTES),
     );
 
-    assert_status_transition_succeeds(&store, empty_update_input(), TaskStatus::Backlog);
+    assert_status_transition_succeeds(&store, TaskStatus::Backlog);
 
     assert!(
         store.get_chunk("chunk-auto").unwrap().is_none(),
@@ -631,7 +697,7 @@ fn update_task_pending_to_backlog_no_chunks_succeeds() {
     task.status = TaskStatus::Pending;
     seed_task(&store, &task);
 
-    assert_status_transition_succeeds(&store, empty_update_input(), TaskStatus::Backlog);
+    assert_status_transition_succeeds(&store, TaskStatus::Backlog);
 }
 
 #[test]
@@ -642,10 +708,10 @@ fn update_task_backlog_to_pending_leaves_chunks_untouched() {
     seed_task(&store, &task);
     seed_chunk(
         &store,
-        &make_scheduled_chunk("chunk-auto", "task-1", 30).with_fixed(false),
+        &make_scheduled_chunk("chunk-auto", "task-1", DEFAULT_MIN_CHUNK_MINUTES).with_fixed(false),
     );
 
-    assert_status_transition_succeeds(&store, empty_update_input(), TaskStatus::Pending);
+    assert_status_transition_succeeds(&store, TaskStatus::Pending);
     assert!(
         store.get_chunk("chunk-auto").unwrap().is_some(),
         "reverse transition (Backlog to Pending) must not delete any chunks"
@@ -656,8 +722,8 @@ fn update_task_backlog_to_pending_leaves_chunks_untouched() {
 fn create_task_rejects_start_after_deadline() {
     let store = test_store();
     let mut input = valid_create_input();
-    input.deadline = utc(2026, 6, 1, 0, 0);
-    input.start_date = Some(utc(2026, 6, 10, 0, 0)); // after deadline
+    input.deadline = window_start();
+    input.start_date = Some(window_end()); // after deadline
     let result = create_task(&store, input, test_now());
     assert!(
         matches!(result, Err(AppError::Validation(_))),
@@ -665,9 +731,9 @@ fn create_task_rejects_start_after_deadline() {
     );
 }
 
-#[test_case(utc(2026, 6, 1, 0, 0), utc(2026, 6, 10, 0, 0), true  ; "start before deadline ok")]
-#[test_case(utc(2026, 6, 1, 0, 0), utc(2026, 6, 1, 0, 0),  true  ; "start equals deadline ok")]
-#[test_case(utc(2026, 6, 10, 0, 0), utc(2026, 6, 1, 0, 0), false ; "start after deadline fail")]
+#[test_case(window_start(), window_end(), true  ; "start before deadline ok")]
+#[test_case(window_start(), window_start(),  true  ; "start equals deadline ok")]
+#[test_case(window_end(), window_start(), false ; "start after deadline fail")]
 fn update_task_date_patch_both(start: DateTime<Utc>, deadline: DateTime<Utc>, ok: bool) {
     let store = test_store();
     seed_task(&store, &make_task("task-1"));
@@ -683,13 +749,13 @@ fn update_task_date_patch_both(start: DateTime<Utc>, deadline: DateTime<Utc>, ok
 }
 
 #[test_case(
-    None, Some(utc(2026, 6, 10, 0, 0)),
-    Some(Some(utc(2026, 6, 15, 0, 0))), None ;
+    None, Some(window_end()),
+    Some(Some(after_window_end())), None ;
     "start_date patch after existing deadline"
 )]
 #[test_case(
-    Some(utc(2026, 6, 1, 0, 0)), Some(utc(2026, 6, 10, 0, 0)),
-    None, Some(utc(2026, 5, 1, 0, 0)) ;
+    Some(window_start()), Some(window_end()),
+    None, Some(before_window_start()) ;
     "deadline patch before existing start_date"
 )]
 #[allow(clippy::option_option)] // UpdateTaskInput.start_date is Option<Option<T>>: None=no-patch, Some(None)=clear, Some(Some(v))=set
@@ -723,8 +789,8 @@ fn update_task_terminal_task_skips_date_validation(status: TaskStatus) {
     // see update_task_terminal_task_cosmetic_edit_skips_capacity_validation
     let mut task = make_task("task-term");
     task.status = status;
-    task.start_date = Some(utc(2026, 9, 1, 0, 0));
-    task.deadline = Some(utc(2026, 1, 1, 0, 0)); // start > deadline (inverted)
+    task.start_date = Some(late_date());
+    task.deadline = Some(early_date());
     seed_task(&store, &task);
 
     let mut input = empty_update_input();
@@ -755,7 +821,7 @@ fn update_task_blank_title_rejected() {
 fn update_task_stamps_injected_now() {
     let store = test_store();
     seed_task(&store, &make_task("task-1"));
-    let now = utc(2026, 5, 15, 10, 0);
+    let now = stamp_now();
     let updated = update_task(&store, "task-1", empty_update_input(), now).expect("should succeed");
     assert_eq!(updated.updated_at, now);
 }
@@ -763,7 +829,7 @@ fn update_task_stamps_injected_now() {
 #[test]
 fn create_task_stamps_injected_now() {
     let store = test_store();
-    let now = utc(2026, 5, 15, 10, 0);
+    let now = stamp_now();
     let task = create_task(&store, valid_create_input(), now).expect("should succeed");
     assert_eq!(task.created_at, now);
     assert_eq!(task.updated_at, now);
@@ -800,7 +866,7 @@ fn delete_task_recurring_stamps_updated_at() {
     let store = test_store();
     let task = make_task("task-1").with_template("template-1");
     seed_task(&store, &task);
-    let now = utc(2026, 5, 15, 10, 0);
+    let now = stamp_now();
 
     delete_task(&store, "task-1", now).expect("should succeed");
 

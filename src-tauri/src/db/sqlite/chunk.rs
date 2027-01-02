@@ -11,8 +11,8 @@ use rusqlite::Connection;
 
 use super::task::fetch_labels_for_tasks;
 use super::{
-    format_optional_datetime, parse_datetime, parse_optional_datetime, priority_from_i64,
-    SqliteStore, TxStore,
+    format_optional_datetime, optional_datetime, parse_datetime, priority_from_i64, SqliteStore,
+    TxStore,
 };
 use crate::domain::enums::ChunkStatus;
 use crate::domain::inputs::AgendaItem;
@@ -42,21 +42,47 @@ pub(super) fn chunk_status_from_str(s: &str) -> Result<ChunkStatus, AppError> {
 const CHUNK_SELECT_COLS: &str = "id, task_id, start_time, end_time, status, is_fixed, \
      logged_minutes, completed_at, google_event_id, created_at, updated_at";
 
-/// Build a [`Chunk`] from a row of the `chunks` table (11 columns in SELECT order).
+/// The column names of `CHUNK_SELECT_COLS`.
+fn chunk_cols() -> impl Iterator<Item = &'static str> {
+    CHUNK_SELECT_COLS.split(',').map(str::trim)
+}
+
+/// Gives the INSERT statement for `chunks`, with one `:column` bind for each column of
+/// `CHUNK_SELECT_COLS`. The bind names must match `execute_chunk_write`.
+fn insert_chunk_sql() -> String {
+    let placeholders = chunk_cols()
+        .map(|col| format!(":{col}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("INSERT INTO chunks ({CHUNK_SELECT_COLS}) VALUES ({placeholders})")
+}
+
+/// The first column is the key: the other columns are set where it equals `:id`. The bind names
+/// are the column names and must match `execute_chunk_write`.
+fn update_chunk_sql() -> String {
+    let assignments = chunk_cols()
+        .skip(1)
+        .map(|col| format!("{col} = :{col}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("UPDATE chunks SET {assignments} WHERE id = :id")
+}
+
+/// Build a [`Chunk`] from a row of the `chunks` table.
 ///
 /// Placeholders are filled by [`finalize_chunk`]; see [`RawChunkFields`].
 /// Gives `rusqlite::Error` when a column is missing or a value has another type.
 fn row_to_chunk(row: &rusqlite::Row<'_>) -> Result<Chunk, rusqlite::Error> {
     Ok(Chunk {
-        id: row.get(0)?,
-        task_id: row.get(1)?,
-        start_time: DateTime::<Utc>::UNIX_EPOCH, // placeholder — overwritten by finalize_chunk
+        id: row.get("id")?,
+        task_id: row.get("task_id")?,
+        start_time: DateTime::<Utc>::UNIX_EPOCH,
         end_time: DateTime::<Utc>::UNIX_EPOCH,
         status: ChunkStatus::Scheduled,
-        is_fixed: row.get(5)?,
-        logged_minutes: row.get(6)?,
+        is_fixed: row.get("is_fixed")?,
+        logged_minutes: row.get("logged_minutes")?,
         completed_at: None,
-        google_event_id: row.get(8)?,
+        google_event_id: row.get("google_event_id")?,
         created_at: DateTime::<Utc>::UNIX_EPOCH,
         updated_at: DateTime::<Utc>::UNIX_EPOCH,
     })
@@ -73,17 +99,23 @@ type RawChunkFields = (String, String, String, Option<String>, String, String);
 /// Gives `rusqlite::Error` when a column is missing or a value has another type.
 fn row_to_raw_chunk_fields(row: &rusqlite::Row<'_>) -> Result<RawChunkFields, rusqlite::Error> {
     Ok((
-        row.get(2)?,  // start_time
-        row.get(3)?,  // end_time
-        row.get(4)?,  // status
-        row.get(7)?,  // completed_at
-        row.get(9)?,  // created_at
-        row.get(10)?, // updated_at
+        row.get("start_time")?,
+        row.get("end_time")?,
+        row.get("status")?,
+        row.get("completed_at")?,
+        row.get("created_at")?,
+        row.get("updated_at")?,
     ))
 }
 
-fn parse_opt_dt(s: Option<&str>) -> Result<Option<DateTime<Utc>>, AppError> {
-    Ok(s.map(parse_optional_datetime).transpose()?.flatten())
+fn read_chunk_row(row: &rusqlite::Row<'_>) -> Result<(Chunk, RawChunkFields), rusqlite::Error> {
+    Ok((row_to_chunk(row)?, row_to_raw_chunk_fields(row)?))
+}
+
+const OVERLAPS_RANGE: &str = "WHERE start_time < ?1 AND end_time > ?2";
+
+fn range_params(start: DateTime<Utc>, end: DateTime<Utc>) -> [String; 2] {
+    [end.to_rfc3339(), start.to_rfc3339()]
 }
 
 /// Parses the raw column text into the placeholder fields of `chunk`. Each datetime text must be
@@ -102,12 +134,29 @@ fn finalize_chunk(
     chunk.start_time = parse_datetime(start_time_str, "start_time")?;
     chunk.end_time = parse_datetime(end_time_str, "end_time")?;
     chunk.status = chunk_status_from_str(status_str)?;
-    chunk.completed_at = parse_opt_dt(completed_at_str)?;
+    chunk.completed_at = optional_datetime(completed_at_str, "completed_at")?;
     chunk.created_at = parse_datetime(created_at_str, "created_at")?;
     chunk.updated_at = parse_datetime(updated_at_str, "updated_at")?;
     Ok(chunk)
 }
 
+/// Fills the placeholder fields of `chunk` from the raw column values in `raw`. Gives `AppError`
+/// when a datetime or the status text in `raw` is invalid, as [`finalize_chunk`] does.
+fn finalize_raw(chunk: Chunk, raw: &RawChunkFields) -> Result<Chunk, AppError> {
+    let (start, end, status, completed, created, updated) = raw;
+    finalize_chunk(
+        chunk,
+        start,
+        end,
+        status,
+        completed.as_deref(),
+        created,
+        updated,
+    )
+}
+
+/// Finalizes each row into a `Chunk`, in row order. Stops at the first row or parse error and
+/// returns that error.
 fn collect_chunks(
     rows: rusqlite::MappedRows<
         '_,
@@ -116,17 +165,8 @@ fn collect_chunks(
 ) -> Result<Vec<Chunk>, AppError> {
     let mut result = Vec::new();
     for row in rows {
-        let (chunk, (start, end, status, completed, created, updated)) = row?;
-        let chunk = finalize_chunk(
-            chunk,
-            &start,
-            &end,
-            &status,
-            completed.as_deref(),
-            &created,
-            &updated,
-        )?;
-        result.push(chunk);
+        let (chunk, raw) = row?;
+        result.push(finalize_raw(chunk, &raw)?);
     }
     Ok(result)
 }
@@ -135,19 +175,19 @@ fn collect_chunks(
 /// binding. The bind names must match the column names of `CHUNK_SELECT_COLS`. Gives `AppError`
 /// when the statement fails to run.
 fn execute_chunk_write(stmt: &mut rusqlite::Statement<'_>, chunk: &Chunk) -> Result<(), AppError> {
-    stmt.execute(rusqlite::params![
-        chunk.id,
-        chunk.task_id,
-        chunk.start_time.to_rfc3339(),
-        chunk.end_time.to_rfc3339(),
-        chunk_status_to_str(chunk.status),
-        chunk.is_fixed,
-        chunk.logged_minutes,
-        format_optional_datetime(chunk.completed_at.as_ref()),
-        chunk.google_event_id,
-        chunk.created_at.to_rfc3339(),
-        chunk.updated_at.to_rfc3339(),
-    ])?;
+    stmt.execute(rusqlite::named_params! {
+        ":id": chunk.id,
+        ":task_id": chunk.task_id,
+        ":start_time": chunk.start_time.to_rfc3339(),
+        ":end_time": chunk.end_time.to_rfc3339(),
+        ":status": chunk_status_to_str(chunk.status),
+        ":is_fixed": chunk.is_fixed,
+        ":logged_minutes": chunk.logged_minutes,
+        ":completed_at": format_optional_datetime(chunk.completed_at.as_ref()),
+        ":google_event_id": chunk.google_event_id,
+        ":created_at": chunk.created_at.to_rfc3339(),
+        ":updated_at": chunk.updated_at.to_rfc3339(),
+    })?;
     Ok(())
 }
 
@@ -160,21 +200,29 @@ fn query_chunks(
 ) -> Result<Vec<Chunk>, AppError> {
     let sql = format!("SELECT {CHUNK_SELECT_COLS} FROM chunks {tail}");
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params, |row| {
-        let chunk = row_to_chunk(row)?;
-        let raw = row_to_raw_chunk_fields(row)?;
-        Ok((chunk, raw))
-    })?;
+    let rows = stmt.query_map(params, read_chunk_row)?;
     collect_chunks(rows)
 }
 
+/// `tail` is a static WHERE clause with two binds: `?1` takes `is_fixed`, and `?2` takes the
+/// stored text of `status`.
+fn query_chunks_with_fixed_status(
+    conn: &Connection,
+    tail: &str,
+    is_fixed: bool,
+    status: ChunkStatus,
+) -> Result<Vec<Chunk>, AppError> {
+    query_chunks(
+        conn,
+        tail,
+        rusqlite::params![is_fixed, chunk_status_to_str(status)],
+    )
+}
+
+/// Gives `AppError` when the insert breaks a constraint, such as a stored `id` or a `task_id`
+/// with no task.
 fn create_chunk(conn: &Connection, chunk: &Chunk) -> Result<(), AppError> {
-    let mut stmt = conn.prepare(
-        "INSERT INTO chunks (\
-            id, task_id, start_time, end_time, status, is_fixed, \
-            logged_minutes, completed_at, google_event_id, created_at, updated_at\
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-    )?;
+    let mut stmt = conn.prepare(&insert_chunk_sql())?;
     execute_chunk_write(&mut stmt, chunk)
 }
 
@@ -188,13 +236,7 @@ fn get_chunk(conn: &Connection, id: &str) -> Result<Option<Chunk>, AppError> {
 /// `Ok(())`. Gives `AppError` when the update breaks a constraint, such as a `task_id` with no
 /// task.
 fn update_chunk(conn: &Connection, chunk: &Chunk) -> Result<(), AppError> {
-    let mut stmt = conn.prepare(
-        "UPDATE chunks SET \
-            task_id = ?2, start_time = ?3, end_time = ?4, status = ?5, \
-            is_fixed = ?6, logged_minutes = ?7, completed_at = ?8, \
-            google_event_id = ?9, created_at = ?10, updated_at = ?11 \
-        WHERE id = ?1",
-    )?;
+    let mut stmt = conn.prepare(&update_chunk_sql())?;
     execute_chunk_write(&mut stmt, chunk)
 }
 
@@ -212,11 +254,7 @@ fn get_chunks_in_range(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> Result<Vec<Chunk>, AppError> {
-    query_chunks(
-        conn,
-        "WHERE start_time < ?1 AND end_time > ?2",
-        rusqlite::params![end.to_rfc3339(), start.to_rfc3339()],
-    )
+    query_chunks(conn, OVERLAPS_RANGE, range_params(start, end))
 }
 
 type RawAgendaRow = (
@@ -235,26 +273,11 @@ fn assemble_agenda_item(
     raw: RawAgendaRow,
     labels_map: &HashMap<String, Vec<String>>,
 ) -> Result<AgendaItem, AppError> {
-    let (
-        chunk,
-        (start_str, end_str, status, completed, created, updated),
-        title,
-        priority,
-        template_id,
-        deadline_str,
-    ) = raw;
-    let chunk = finalize_chunk(
-        chunk,
-        &start_str,
-        &end_str,
-        &status,
-        completed.as_deref(),
-        &created,
-        &updated,
-    )?;
+    let (chunk, raw_fields, title, priority, template_id, deadline_str) = raw;
+    let chunk = finalize_raw(chunk, &raw_fields)?;
     let task_priority = priority_from_i64(priority)?;
     let task_labels = labels_map.get(&chunk.task_id).cloned().unwrap_or_default();
-    let task_deadline = parse_opt_dt(deadline_str.as_deref())?;
+    let task_deadline = optional_datetime(deadline_str.as_deref(), "deadline")?;
     Ok(AgendaItem {
         chunk,
         task_title: title,
@@ -273,28 +296,25 @@ fn get_agenda_in_range(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> Result<Vec<AgendaItem>, AppError> {
-    // Chunk columns first, in `CHUNK_SELECT_COLS` order (indices 0..=10, read
-    // by the shared chunk mappers), then the task fields the agenda needs
-    // (11..=14). The inner join drops any chunk whose task is absent — a state
-    // the FK forbids — so there is no orphan branch to handle here.
-    let sql = "SELECT c.id, c.task_id, c.start_time, c.end_time, c.status, c.is_fixed, \
-         c.logged_minutes, c.completed_at, c.google_event_id, c.created_at, c.updated_at, \
+    let chunk_cols = chunk_cols()
+        .map(|col| format!("c.{col}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // A foreign key forbids a chunk without a task.
+    let sql = format!(
+        "SELECT {chunk_cols}, \
          t.title, t.priority, t.recurring_template_id, t.deadline \
-         FROM chunks c INNER JOIN tasks t ON c.task_id = t.id \
-         WHERE c.start_time < ?1 AND c.end_time > ?2";
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map(
-        rusqlite::params![end.to_rfc3339(), start.to_rfc3339()],
-        |row| {
-            let chunk = row_to_chunk(row)?;
-            let raw = row_to_raw_chunk_fields(row)?;
-            let title: String = row.get(11)?;
-            let priority_i64: i64 = row.get(12)?;
-            let template_id: Option<String> = row.get(13)?;
-            let deadline: Option<String> = row.get(14)?;
-            Ok((chunk, raw, title, priority_i64, template_id, deadline))
-        },
-    )?;
+         FROM chunks c INNER JOIN tasks t ON c.task_id = t.id {OVERLAPS_RANGE}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(range_params(start, end), |row| {
+        let (chunk, raw) = read_chunk_row(row)?;
+        let title: String = row.get("title")?;
+        let priority_i64: i64 = row.get("priority")?;
+        let template_id: Option<String> = row.get("recurring_template_id")?;
+        let deadline: Option<String> = row.get("deadline")?;
+        Ok((chunk, raw, title, priority_i64, template_id, deadline))
+    })?;
 
     // Collect all rows before the label fetch to avoid N+1 per-task queries.
     let mut raw_rows: Vec<RawAgendaRow> = Vec::new();
@@ -316,26 +336,29 @@ fn get_agenda_in_range(
 }
 
 fn get_auto_chunks(conn: &Connection) -> Result<Vec<Chunk>, AppError> {
-    query_chunks(
+    query_chunks_with_fixed_status(
         conn,
-        "WHERE is_fixed = 0 AND status != ?1",
-        rusqlite::params![chunk_status_to_str(ChunkStatus::Completed)],
+        "WHERE is_fixed = ?1 AND status != ?2",
+        false,
+        ChunkStatus::Completed,
     )
 }
 
-fn get_all_fixed_and_completed(conn: &Connection) -> Result<Vec<Chunk>, AppError> {
-    query_chunks(
+fn get_fixed_or_completed_chunks(conn: &Connection) -> Result<Vec<Chunk>, AppError> {
+    query_chunks_with_fixed_status(
         conn,
-        "WHERE is_fixed = 1 OR status = ?1",
-        rusqlite::params![chunk_status_to_str(ChunkStatus::Completed)],
+        "WHERE is_fixed = ?1 OR status = ?2",
+        true,
+        ChunkStatus::Completed,
     )
 }
 
 fn get_fixed_scheduled_chunks(conn: &Connection) -> Result<Vec<Chunk>, AppError> {
-    query_chunks(
+    query_chunks_with_fixed_status(
         conn,
-        "WHERE is_fixed = 1 AND status = ?1",
-        rusqlite::params![chunk_status_to_str(ChunkStatus::Scheduled)],
+        "WHERE is_fixed = ?1 AND status = ?2",
+        true,
+        ChunkStatus::Scheduled,
     )
 }
 
@@ -423,8 +446,8 @@ impl<C: WithConn> ChunkStore for C {
         self.with_conn(get_auto_chunks)
     }
 
-    fn get_all_fixed_and_completed(&self) -> Result<Vec<Chunk>, AppError> {
-        self.with_conn(get_all_fixed_and_completed)
+    fn get_fixed_or_completed_chunks(&self) -> Result<Vec<Chunk>, AppError> {
+        self.with_conn(get_fixed_or_completed_chunks)
     }
 
     fn get_fixed_scheduled_chunks(&self) -> Result<Vec<Chunk>, AppError> {

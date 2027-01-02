@@ -13,6 +13,8 @@
 //! are stored in the OS keyring; access tokens are memory-only (never written to
 //! disk).
 
+mod redirect_page;
+
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -34,15 +36,23 @@ use crate::calendar::google_http;
 pub use crate::calendar::google_token::ClientCredentialStore;
 use crate::calendar::google_token::{KeyringStore, PersistedCredential, StoredToken};
 use crate::error::AppError;
+#[cfg(test)]
+use crate::test_support::TestClock;
 use crate::traits::calendar_sync::{
     AuthStatus, CalendarSync, ExternalCalendar, ExternalEvent, RemoteChunkEvent, SyncOp,
     SyncOpResult, UserEventPayload,
 };
+use crate::traits::clock::ClockProvider;
+use redirect_page::redirect_page;
 
 const AUTH_TIMEOUT_SECS: u64 = 300;
+const OAUTH_SCOPE_APP_CREATED: &str = "https://www.googleapis.com/auth/calendar.app.created";
+const OAUTH_PROMPT_CONSENT: &str = "consent";
 const TOKEN_REFRESH_MARGIN_SECS: i64 = 60;
 const DEFAULT_TOKEN_TTL_SECS: i64 = 3600;
 const HTTP_REQUEST_BUFFER_SIZE: usize = 4096;
+const HTTP_OK_STATUS_LINE: &str = "HTTP/1.1 200 OK";
+const LOOPBACK_HOST: &str = "127.0.0.1";
 
 /// Client credentials for the Google OAuth app, from compile-time variables or the OS keyring.
 ///
@@ -167,8 +177,6 @@ struct RefreshResponse {
     refresh_token: Option<String>,
 }
 
-/// Google Calendar sync provider.
-///
 /// Thread-safe: `pending` and `cached_token` are guarded by `Mutex`; all other
 /// fields are either immutable after construction or `Clone + Send`.
 //
@@ -184,6 +192,7 @@ pub struct GoogleCalendarSync {
     pending: Arc<Mutex<PendingSlot>>,
     pending_changed: Arc<Condvar>,
     cached_token: Arc<Mutex<Option<CachedToken>>>,
+    clock: Arc<dyn ClockProvider>,
 }
 
 impl GoogleCalendarSync {
@@ -192,15 +201,24 @@ impl GoogleCalendarSync {
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::CalendarSync`] if the platform keyring rejects the
-    /// derived service or username values (e.g., exceeds length limits).
-    pub fn new(creds: GoogleCredentials, token_path: &Path) -> Result<Self, AppError> {
+    /// Returns [`AppError::CalendarSync`] if the platform keyring rejects the derived service
+    /// or username values (e.g., exceeds length limits).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `reqwest::blocking::Client` cannot be built (TLS init failure).
+    pub fn new(
+        creds: GoogleCredentials,
+        token_path: &Path,
+        clock: Arc<dyn ClockProvider>,
+    ) -> Result<Self, AppError> {
         let keyring = KeyringStore::for_token_path(token_path)?;
         Ok(Self::build(
             creds,
             keyring,
             GoogleEndpoints::default(),
             Duration::from_secs(AUTH_TIMEOUT_SECS),
+            clock,
         ))
     }
 
@@ -212,6 +230,7 @@ impl GoogleCalendarSync {
         keyring: KeyringStore,
         endpoints: GoogleEndpoints,
         auth_timeout: Duration,
+        clock: Arc<dyn ClockProvider>,
     ) -> Self {
         let http = reqwest::blocking::Client::builder()
             // SSRF prevention: do not follow redirects automatically
@@ -231,6 +250,7 @@ impl GoogleCalendarSync {
             })),
             pending_changed: Arc::new(Condvar::new()),
             cached_token: Arc::new(Mutex::new(None)),
+            clock,
         }
     }
 
@@ -241,12 +261,12 @@ impl GoogleCalendarSync {
         endpoints: GoogleEndpoints,
         auth_timeout: Duration,
     ) -> Self {
-        Self::build(creds, keyring, endpoints, auth_timeout)
+        Self::build(creds, keyring, endpoints, auth_timeout, Arc::new(TestClock))
     }
 
     #[cfg(test)]
     pub(crate) fn new_with_mock_keyring(creds: GoogleCredentials, keyring: KeyringStore) -> Self {
-        Self::build(
+        Self::with_mock_keyring(
             creds,
             keyring,
             GoogleEndpoints::default(),
@@ -254,14 +274,14 @@ impl GoogleCalendarSync {
         )
     }
 
+    pub(super) fn clock(&self) -> &dyn ClockProvider {
+        self.clock.as_ref()
+    }
+
     /// Used by test helpers that need a "connected" provider without going through an HTTP refresh grant.
     #[cfg(test)]
     pub(crate) fn seed_access_token(&self, access_token: String, expires_at: DateTime<Utc>) {
-        let mut cache = self.cached_token.lock().expect("cache lock in seed");
-        *cache = Some(CachedToken {
-            access_token,
-            expires_at,
-        });
+        set_cached_token(&self.cached_token, access_token, expires_at);
     }
 
     #[cfg(test)]
@@ -316,13 +336,14 @@ impl GoogleCalendarSync {
     }
 
     /// Exchanges the stored refresh token for a new access token, then saves the result and
-    /// caches it only when the save succeeds. Keeps the old refresh token when the response omits one. Returns the new access
-    /// token.
+    /// caches it only when the save succeeds. Keeps the old refresh token when the response omits
+    /// one. A response without a usable `expires_in` counts the expiry from `now` with
+    /// `DEFAULT_TOKEN_TTL_SECS`. Returns the new access token.
     /// Gives `AppError::CalendarSync` when the refresh token is missing, the request fails, the
     /// HTTP status is not a success, or the response does not parse. A keyring save error is
     /// returned as well.
     fn refresh(&self, cred: PersistedCredential, now: DateTime<Utc>) -> Result<String, AppError> {
-        let started = std::time::Instant::now();
+        let started = self.clock.instant();
         let refresh_token = cred.refresh_token.ok_or_else(|| {
             AppError::CalendarSync(
                 "reconnect required: refresh token missing — disconnect and reconnect".into(),
@@ -341,13 +362,7 @@ impl GoogleCalendarSync {
             .post(&self.endpoints.token_url)
             .form(&params)
             .send()
-            .map_err(|e| {
-                AppError::CalendarSync(format!(
-                    "token refresh request failed: {}",
-                    e.status()
-                        .map_or_else(|| "network error".to_owned(), |s| s.to_string())
-                ))
-            })?;
+            .map_err(|e| AppError::CalendarSync(format!("token refresh request failed: {e}")))?;
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -360,8 +375,10 @@ impl GoogleCalendarSync {
             AppError::CalendarSync(format!("token refresh response parse error: {e}"))
         })?;
 
-        let expires_at =
-            now + chrono::Duration::seconds(resp.expires_in.unwrap_or(DEFAULT_TOKEN_TTL_SECS));
+        let expires_at = now
+            + resp
+                .expires_in
+                .map_or_else(default_token_ttl, chrono::Duration::seconds);
         let new_refresh_token = resp.refresh_token.or(Some(refresh_token));
 
         self.keyring.save(&PersistedCredential {
@@ -369,17 +386,11 @@ impl GoogleCalendarSync {
             expires_at,
         })?;
 
-        {
-            let mut cache = self.cached_token.lock().expect("cache lock in refresh");
-            *cache = Some(CachedToken {
-                access_token: resp.access_token.clone(),
-                expires_at,
-            });
-        }
+        set_cached_token(&self.cached_token, resp.access_token.clone(), expires_at);
 
         log::info!(
             "google: token refresh took {}ms",
-            started.elapsed().as_millis()
+            self.clock.elapsed_since(started).as_millis()
         );
         Ok(resp.access_token)
     }
@@ -397,12 +408,24 @@ impl GoogleCalendarSync {
         self.cached_token.lock().expect("cache lock").is_some()
     }
 
-    /// Block until `auth_status` is no longer `Pending`, or `max_wait` elapses.
-    ///
-    /// Uses a condvar paired with the pending-slot mutex — no busy-poll, no
-    /// `Instant::now()` calls in the caller.
+    /// Reports whether a token is cached or the OS keyring holds a credential. Reads the keyring
+    /// only when no token is cached. Gives the keyring error when that read fails. Panics if the
+    /// cache lock is poisoned.
+    fn has_stored_credential(&self) -> Result<bool, AppError> {
+        Ok(self.has_cached_token() || self.keyring.load()?.is_some())
+    }
+
+    /// Block until a `finish_flow` wake finds the pending slot empty, or `max_wait` elapses.
+    /// Returns at once when no flow is pending. The wait does
+    /// not wake when the flow deadline passes. Uses a condvar, not a busy-poll. Gives the result of
+    /// `auth_status` at `now_instant`, which can clear an expired flow and read the keyring. Panics
+    /// if the pending slot lock is poisoned or the condvar wait fails.
     #[cfg(test)]
-    pub(crate) fn wait_status_change(&self, max_wait: Duration) -> AuthStatus {
+    pub(crate) fn wait_status_change(
+        &self,
+        max_wait: Duration,
+        now_instant: Instant,
+    ) -> AuthStatus {
         {
             let guard = self
                 .pending
@@ -413,7 +436,7 @@ impl GoogleCalendarSync {
                 .wait_timeout_while(guard, max_wait, |slot| slot.current.is_some())
                 .expect("condvar wait in wait_status_change");
         }
-        self.auth_status(crate::test_support::test_instant_now())
+        self.auth_status(now_instant)
     }
 }
 
@@ -421,7 +444,7 @@ impl CalendarSync for GoogleCalendarSync {
     // TODO(too-many-lines): split; task 019f9907-ed75-7552-8051-5fe4ffd2e01b
     #[allow(clippy::too_many_lines)]
     fn begin_auth(&self, now: DateTime<Utc>, now_instant: Instant) -> Result<String, AppError> {
-        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| {
+        let listener = TcpListener::bind((LOOPBACK_HOST, 0)).map_err(|e| {
             AppError::CalendarSync(format!("cannot bind loopback auth listener: {e}"))
         })?;
         let port = listener
@@ -429,7 +452,7 @@ impl CalendarSync for GoogleCalendarSync {
             .map_err(|e| AppError::CalendarSync(format!("cannot read loopback port: {e}")))?
             .port();
 
-        let redirect_uri = format!("http://127.0.0.1:{port}");
+        let redirect_uri = format!("http://{LOOPBACK_HOST}:{port}");
 
         let oauth_client = build_oauth_client(&self.creds, &self.endpoints, &redirect_uri)
             .map_err(|e| AppError::CalendarSync(format!("cannot build auth URL: {e}")))?;
@@ -438,9 +461,7 @@ impl CalendarSync for GoogleCalendarSync {
 
         let (consent_url, csrf_token) = oauth_client
             .authorize_url(CsrfToken::new_random)
-            .add_scope(Scope::new(
-                "https://www.googleapis.com/auth/calendar.app.created".to_owned(),
-            ))
+            .add_scope(Scope::new(OAUTH_SCOPE_APP_CREATED.to_owned()))
             // Read/write events on the user's own calendars: reads mirror busy
             // blocks; writes back in-app create/edit/delete of user-owned events
             // (G11 write-through). Broader than `OAUTH_SCOPE_APP_CREATED`, which only
@@ -459,7 +480,7 @@ impl CalendarSync for GoogleCalendarSync {
             .add_extra_param("access_type", "offline")
             // `OAUTH_PROMPT_CONSENT` ensures Google returns a refresh token (required
             // for the "Testing" publishing status where tokens expire after 7 days).
-            .add_extra_param("prompt", "consent")
+            .add_extra_param("prompt", OAUTH_PROMPT_CONSENT)
             .url();
 
         let deadline = now_instant + self.auth_timeout;
@@ -523,12 +544,9 @@ impl CalendarSync for GoogleCalendarSync {
             }
         }
 
-        if self.has_cached_token() {
-            return AuthStatus::Connected { email: None };
-        }
-        match self.keyring.load() {
-            Ok(Some(_)) => AuthStatus::Connected { email: None },
-            Ok(None) => AuthStatus::NotConnected,
+        match self.has_stored_credential() {
+            Ok(true) => AuthStatus::Connected { email: None },
+            Ok(false) => AuthStatus::NotConnected,
             Err(e) => {
                 log::warn!("auth_status: keyring read failed: {e}");
                 AuthStatus::NotConnected
@@ -553,11 +571,11 @@ impl CalendarSync for GoogleCalendarSync {
     }
 
     fn is_available(&self) -> bool {
-        self.has_cached_token() || matches!(self.keyring.load(), Ok(Some(_)))
+        matches!(self.has_stored_credential(), Ok(true))
     }
 
     fn list_calendars(&self, now: DateTime<Utc>) -> Result<Vec<ExternalCalendar>, AppError> {
-        google_http::list_calendars(self, &default_backoff(), now)
+        google_http::list_calendars(self, &google_http::BackoffPolicy::default(), now)
     }
 
     fn list_events(
@@ -567,11 +585,18 @@ impl CalendarSync for GoogleCalendarSync {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Vec<ExternalEvent>, AppError> {
-        google_http::list_events(self, &default_backoff(), now, calendar_id, start, end)
+        google_http::list_events(
+            self,
+            &google_http::BackoffPolicy::default(),
+            now,
+            calendar_id,
+            start,
+            end,
+        )
     }
 
     fn ensure_app_calendar(&self, now: DateTime<Utc>) -> Result<String, AppError> {
-        google_http::create_calendar(self, &default_backoff(), now)
+        google_http::create_calendar(self, &google_http::BackoffPolicy::default(), now)
     }
 
     fn list_app_calendar_events(
@@ -583,7 +608,7 @@ impl CalendarSync for GoogleCalendarSync {
     ) -> Result<Vec<RemoteChunkEvent>, AppError> {
         google_http::list_app_calendar_events(
             self,
-            &default_backoff(),
+            &google_http::BackoffPolicy::default(),
             now,
             calendar_id,
             start,
@@ -599,7 +624,7 @@ impl CalendarSync for GoogleCalendarSync {
     ) -> Result<Vec<SyncOpResult>, AppError> {
         google_http::batch_sync_ops(
             self,
-            &default_backoff(),
+            &google_http::BackoffPolicy::default(),
             now,
             google_http::BATCH_MAX_OPS,
             calendar_id,
@@ -613,7 +638,13 @@ impl CalendarSync for GoogleCalendarSync {
         calendar_id: &str,
         payload: &UserEventPayload,
     ) -> Result<ExternalEvent, AppError> {
-        google_http::create_user_event(self, &default_backoff(), now, calendar_id, payload)
+        google_http::create_user_event(
+            self,
+            &google_http::BackoffPolicy::default(),
+            now,
+            calendar_id,
+            payload,
+        )
     }
 
     fn update_user_event(
@@ -625,7 +656,7 @@ impl CalendarSync for GoogleCalendarSync {
     ) -> Result<ExternalEvent, AppError> {
         google_http::update_user_event(
             self,
-            &default_backoff(),
+            &google_http::BackoffPolicy::default(),
             now,
             calendar_id,
             event_id,
@@ -641,12 +672,30 @@ impl CalendarSync for GoogleCalendarSync {
     ) -> Result<(), AppError> {
         // A user-event delete is identical to a chunk-event delete — both are
         // idempotent deletes by event id, with no marker involved.
-        google_http::delete_event(self, &default_backoff(), now, calendar_id, event_id)
+        google_http::delete_event(
+            self,
+            &google_http::BackoffPolicy::default(),
+            now,
+            calendar_id,
+            event_id,
+        )
     }
 }
 
-fn default_backoff() -> google_http::BackoffPolicy {
-    google_http::BackoffPolicy::default()
+/// Panics if the cache lock is poisoned.
+fn set_cached_token(
+    cache: &Mutex<Option<CachedToken>>,
+    access_token: String,
+    expires_at: DateTime<Utc>,
+) {
+    *cache.lock().expect("cache lock in set_cached_token") = Some(CachedToken {
+        access_token,
+        expires_at,
+    });
+}
+
+fn default_token_ttl() -> chrono::Duration {
+    chrono::Duration::seconds(DEFAULT_TOKEN_TTL_SECS)
 }
 
 /// Builds the OAuth client for `creds`, `endpoints`, and `redirect_uri`. Gives `Err` when the auth
@@ -720,29 +769,22 @@ fn run_auth_worker(
     pending: &Arc<Mutex<PendingSlot>>,
     pending_changed: &Arc<Condvar>,
     auth_timeout: Duration,
-    now: DateTime<Utc>,
+    flow_started_at: DateTime<Utc>,
 ) {
-    let Some(stream) = accept_with_timeout(listener, auth_timeout) else {
-        return finish_flow(
-            pending,
-            pending_changed,
-            my_generation,
-            keyring,
-            cached_token,
-            None,
-        );
-    };
-
-    let result = parse_and_exchange(
-        stream,
-        pkce_verifier,
-        expected_state,
-        redirect_uri,
-        creds,
-        endpoints,
-        http,
-        now,
-    );
+    let stored = accept_with_timeout(listener, auth_timeout).and_then(|stream| {
+        parse_and_exchange(
+            stream,
+            pkce_verifier,
+            expected_state,
+            redirect_uri,
+            creds,
+            endpoints,
+            http,
+            flow_started_at,
+        )
+        .ok()
+        .flatten()
+    });
 
     finish_flow(
         pending,
@@ -750,53 +792,12 @@ fn run_auth_worker(
         my_generation,
         keyring,
         cached_token,
-        result.ok().flatten(),
+        stored,
     );
 }
 
-/// Returns the HTML page that the browser shows after the redirect. `success` selects the success
-/// or the failure page.
+/// Parses the loopback redirect and exchanges its code for a token.
 ///
-/// Must be served with an explicit UTF-8 charset (header + meta) — without it
-/// browsers fall back to Latin-1 and mangle the non-ASCII text. The phrase
-/// "close this tab" is asserted by the loopback tests.
-fn redirect_page(success: bool) -> String {
-    const SUCCESS_COLOR: &str = "#10b981";
-    const ERROR_COLOR: &str = "#ef4444";
-    let (mark, mark_color, heading, detail) = if success {
-        (
-            "✓",
-            SUCCESS_COLOR,
-            "Connected to Google Calendar",
-            "Authorization received — you can close this tab and return to Après Work.",
-        )
-    } else {
-        (
-            "✕",
-            ERROR_COLOR,
-            "Sign-in didn't complete",
-            "Authorization failed — you can close this tab and retry from Après Work's settings.",
-        )
-    };
-    format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Après Work</title>
-</head>
-<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:system-ui,sans-serif;background:#f5f5f4;color:#1c1917">
-<main style="text-align:center;padding:2.5rem 3rem;background:#fff;border:1px solid #e7e5e4;border-radius:12px;box-shadow:0 1px 3px rgba(0,0,0,0.08)">
-<div style="font-size:2rem;color:{mark_color}" aria-hidden="true">{mark}</div>
-<h1 style="font-size:1.25rem;margin:0.5rem 0">{heading}</h1>
-<p style="margin:0;color:#57534e">{detail}</p>
-</main>
-</body>
-</html>"#
-    )
-}
-
 /// Takes `pkce_verifier` by value (consumed by the exchange if it reaches
 /// that point — `set_pkce_verifier` requires ownership).
 ///
@@ -806,7 +807,8 @@ fn redirect_page(success: bool) -> String {
 /// exchange fails.
 ///
 /// Writes the result page to `stream` before it checks the result. A write error is ignored.
-/// The token expiry is counted from `flow_started_at`.
+/// The token expiry is counted from `flow_started_at`. A response without a usable `expires_in`
+/// uses `DEFAULT_TOKEN_TTL_SECS` as the lifetime.
 // TODO(too-many-lines): split; see begin_auth
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn parse_and_exchange(
@@ -817,7 +819,7 @@ fn parse_and_exchange(
     creds: &GoogleCredentials,
     endpoints: &GoogleEndpoints,
     http: &reqwest::blocking::Client,
-    now: DateTime<Utc>,
+    flow_started_at: DateTime<Utc>,
 ) -> Result<Option<StoredToken>, ()> {
     // Read at most HTTP_REQUEST_BUFFER_SIZE bytes (the request line and headers, no body on a GET).
     let mut buf = vec![0u8; HTTP_REQUEST_BUFFER_SIZE];
@@ -829,9 +831,11 @@ fn parse_and_exchange(
     let path = first_line.split_whitespace().nth(1).unwrap_or("/");
 
     // Parse query params via the `url` crate for correct percent-decoding.
-    let parsed_url = Url::parse(&format!("http://127.0.0.1{path}")).map_err(|e| {
-        log::warn!("auth worker: cannot parse redirect URL: {e}");
-    })?;
+    let parsed_url = Url::parse(redirect_uri)
+        .and_then(|base| base.join(path))
+        .map_err(|e| {
+            log::warn!("auth worker: cannot parse redirect URL: {e}");
+        })?;
 
     let mut code: Option<String> = None;
     let mut state: Option<String> = None;
@@ -845,24 +849,23 @@ fn parse_and_exchange(
         }
     }
 
-    let success = error.is_none()
-        && state.as_deref() == Some(expected_state.secret().as_str())
-        && code.is_some();
+    let state_ok = state.as_deref() == Some(expected_state.secret().as_str());
+    let success = error.is_none() && state_ok && code.is_some();
     let body = redirect_page(success);
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "{HTTP_OK_STATUS_LINE}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
     // Best-effort write — the browser tab only needs to show the message.
     let _ = stream.write_all(response.as_bytes());
 
-    if let Some(err_param) = error {
+    if error.is_some() {
+        // Never log the value: see the Security section of the module doc.
         log::warn!("auth worker: provider returned error param");
-        let _ = err_param; // never log its value — could contain sensitive info
         return Ok(None);
     }
-    if state.as_deref() != Some(expected_state.secret().as_str()) {
+    if !state_ok {
         log::warn!("auth worker: state mismatch — possible CSRF, ignoring");
         return Ok(None);
     }
@@ -879,18 +882,15 @@ fn parse_and_exchange(
         .exchange_code(AuthorizationCode::new(auth_code))
         .set_pkce_verifier(pkce_verifier)
         .request(http)
-        .map_err(|e| {
+        .map_err(|_| {
             log::warn!("auth worker: token exchange failed");
-            let _ = e; // see error param handling for security rationale
         })?;
 
-    let expires_at = now
-        + chrono::Duration::from_std(
-            token_response
-                .expires_in()
-                .unwrap_or(Duration::from_secs(DEFAULT_TOKEN_TTL_SECS as u64)),
-        )
-        .unwrap_or(chrono::Duration::hours(1));
+    let expires_at = flow_started_at
+        + token_response
+            .expires_in()
+            .and_then(|ttl| chrono::Duration::from_std(ttl).ok())
+            .unwrap_or_else(default_token_ttl);
 
     Ok(Some(StoredToken {
         access_token: token_response.access_token().secret().clone(),
@@ -921,35 +921,29 @@ fn finish_flow(
     // the save outside this guard to "fix" the latency — that reintroduces
     // the save-after-disconnect race.
     let mut slot = pending.lock().expect("pending slot lock in finish_flow");
-    if slot
+    // A superseded flow, one cleared by disconnect(), or one that auth_status cleared at its
+    // deadline discards everything.
+    let superseded = slot
         .current
         .as_ref()
-        .is_none_or(|p| p.generation != my_generation)
-    {
-        // Superseded or already cleared by disconnect() — discard everything.
-        drop(slot);
-        pending_changed.notify_all();
-        return;
-    }
-    if let Some(token) = stored_token {
-        let cred = PersistedCredential {
-            refresh_token: token.refresh_token,
-            expires_at: token.expires_at,
-        };
-        match keyring.save(&cred) {
-            Ok(()) => {
-                let mut cache = cached_token.lock().expect("cache lock in finish_flow");
-                *cache = Some(CachedToken {
-                    access_token: token.access_token,
-                    expires_at: token.expires_at,
-                });
-            }
-            Err(e) => {
-                log::warn!("auth worker: cannot save credential to keyring: {e}");
+        .is_none_or(|p| p.generation != my_generation);
+    if !superseded {
+        if let Some(token) = stored_token {
+            let cred = PersistedCredential {
+                refresh_token: token.refresh_token,
+                expires_at: token.expires_at,
+            };
+            match keyring.save(&cred) {
+                Ok(()) => {
+                    set_cached_token(cached_token, token.access_token, token.expires_at);
+                }
+                Err(e) => {
+                    log::warn!("auth worker: cannot save credential to keyring: {e}");
+                }
             }
         }
+        slot.current = None;
     }
-    slot.current = None;
     drop(slot);
     pending_changed.notify_all();
 }

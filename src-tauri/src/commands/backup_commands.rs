@@ -136,9 +136,11 @@ mod tests {
     use crate::state::{ActiveState, AppState};
     use crate::test_support::make_scheduler_stack;
 
-    /// A mock app with a managed, pre-filled `ActiveState` on a real
-    /// (temp-dir) database and the noop backup target — deterministic
-    /// regardless of compiled creds.
+    const RESTORE_NOTICE_AT: &str = "2026-07-12T10:00:00+00:00";
+    const ZIP_MAGIC: &[u8] = b"PK";
+
+    /// Noop backup target keeps the test deterministic regardless of compiled
+    /// creds.
     fn backup_app(restore_notice: Option<String>) -> (TempDir, tauri::App<MockRuntime>) {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("apreswork.db");
@@ -175,14 +177,11 @@ mod tests {
 
     #[test]
     fn get_backup_status_reports_disconnected_and_the_restore_notice() {
-        let (_dir, app) = backup_app(Some("2026-07-12T10:00:00+00:00".to_owned()));
+        let (_dir, app) = backup_app(Some(RESTORE_NOTICE_AT.to_owned()));
         let status = get_backup_status(app.state()).expect("status");
         assert!(!status.enabled);
         assert!(!status.connected);
-        assert_eq!(
-            status.restored_this_run.as_deref(),
-            Some("2026-07-12T10:00:00+00:00")
-        );
+        assert_eq!(status.restored_this_run.as_deref(), Some(RESTORE_NOTICE_AT));
     }
 
     #[test]
@@ -209,8 +208,7 @@ mod tests {
             .await
             .expect("export");
         let bytes = std::fs::read(&dest).expect("read export");
-        assert_ne!(bytes, [] as [u8; 0]);
-        assert_eq!(&bytes[0..2], b"PK", "must be a zip archive");
+        assert!(bytes.starts_with(ZIP_MAGIC), "must be a zip archive");
     }
 
     // `import_backup_from_file`'s happy path calls `app.restart()` (process

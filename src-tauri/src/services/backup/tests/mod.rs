@@ -17,12 +17,13 @@ use chrono::{DateTime, Utc};
 use tempfile::tempdir;
 use test_case::test_case;
 
-use super::archive::{self, DB_ENTRY_NAME, PENDING_IMPORT};
+use super::archive::{self, DB_ENTRY_NAME, PENDING_IMPORT, PRE_RESTORE_SUFFIX};
 use super::{
     apply_pending_import, export_if_dirty, export_now, export_on_exit, export_to_file,
     get_backup_status, maybe_export, restore_check, set_backup_enabled, stage_import,
     start_backup_timer, BackupContext, ExportOutcome, RestoreOutcome, RestoreSkipReason,
-    KEY_BACKUP_ENABLED, KEY_BACKUP_INTERVAL_MINUTES, KEY_LAST_BACKUP_ERROR, KEY_LAST_EXPORT_AT,
+    BACKUP_DISABLED_VALUE, BACKUP_ENABLED_VALUE, DEFAULT_INTERVAL_MINUTES, KEY_BACKUP_ENABLED,
+    KEY_BACKUP_INTERVAL_MINUTES, KEY_LAST_BACKUP_ERROR, KEY_LAST_EXPORT_AT,
 };
 use crate::db::migrations;
 use crate::db::sqlite::SqliteStore;
@@ -30,6 +31,16 @@ use crate::error::AppError;
 use crate::test_support::{test_now, test_store, utc};
 use crate::traits::backup::{BackupTarget, RemoteBackupMeta};
 use crate::traits::storage::{ConfigStore as _, Store};
+
+const POLL_CADENCE: Duration = Duration::from_millis(20);
+const WAIT_DEADLINE: Duration = Duration::from_secs(5);
+const POLL_SLEEP: Duration = Duration::from_millis(10);
+const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+const STUCK_PROBE_DELAY: Duration = Duration::from_secs(5);
+const STUCK_EXIT_TIMEOUT: Duration = Duration::from_millis(50);
+const EXIT_BUDGET: Duration = Duration::from_secs(1);
+const NO_BACKUP_ON_TARGET: &str = "no backup on target";
+const IMPORT_ZIP_NAME: &str = "import.zip";
 
 struct MockBackupTarget {
     available: bool,
@@ -48,7 +59,7 @@ impl MockBackupTarget {
             available: true,
             meta: Ok(None),
             meta_delay: Duration::ZERO,
-            download: Err("no backup on target".to_owned()),
+            download: Err(NO_BACKUP_ON_TARGET.to_owned()),
             upload_error: None,
             uploads: Mutex::new(Vec::new()),
         }
@@ -131,6 +142,73 @@ impl BackupTarget for MockBackupTarget {
     }
 }
 
+/// An instant before `base_at`.
+fn earlier_at() -> DateTime<Utc> {
+    utc(2026, 7, 12, 9, 0)
+}
+
+/// The instant that the export fixtures start from.
+fn base_at() -> DateTime<Utc> {
+    utc(2026, 7, 12, 10, 0)
+}
+
+/// A change instant after `base_at`.
+fn changed_after_base_at() -> DateTime<Utc> {
+    utc(2026, 7, 12, 10, 1)
+}
+
+/// The clock of the dirty-gate checks.
+fn dirty_check_now() -> DateTime<Utc> {
+    utc(2026, 7, 12, 10, 2)
+}
+
+/// The change instant of the interval-gate cases.
+fn gate_mutation_at() -> DateTime<Utc> {
+    utc(2026, 7, 12, 10, 3)
+}
+
+/// The clock of the interval-gate cases.
+fn gate_now() -> DateTime<Utc> {
+    utc(2026, 7, 12, 10, 4)
+}
+
+/// A remote change instant after `base_at`.
+fn remote_newer_at() -> DateTime<Utc> {
+    utc(2026, 7, 12, 11, 0)
+}
+
+/// An instant after `base_at`, for the export clock and the newer remote backup.
+fn noon_at() -> DateTime<Utc> {
+    utc(2026, 7, 12, 12, 0)
+}
+
+/// The clock of an import stage.
+fn staged_at() -> DateTime<Utc> {
+    utc(2026, 7, 12, 14, 0)
+}
+
+/// The clock of a second import stage, after `staged_at`.
+fn restaged_at() -> DateTime<Utc> {
+    utc(2026, 7, 12, 15, 0)
+}
+
+/// The instant one default export interval before `gate_now`.
+fn one_interval_ago() -> DateTime<Utc> {
+    gate_now() - chrono::Duration::minutes(DEFAULT_INTERVAL_MINUTES)
+}
+
+/// The earliest whole minute at which an export is still inside the default interval of `gate_now`.
+fn inside_interval() -> DateTime<Utc> {
+    one_interval_ago() + chrono::Duration::minutes(1)
+}
+
+/// An export instant that is well past the default interval before `gate_now`.
+fn long_before_interval() -> DateTime<Utc> {
+    one_interval_ago() - chrono::Duration::minutes(DEFAULT_INTERVAL_MINUTES)
+}
+
+/// A new temporary directory, removed when the returned value drops. Panics when the directory
+/// cannot be created.
 fn test_dir() -> tempfile::TempDir {
     tempdir().expect("test tempdir")
 }
@@ -139,7 +217,7 @@ fn test_dir() -> tempfile::TempDir {
 /// Panics when the database cannot be written.
 fn seeded_dir_10h() -> tempfile::TempDir {
     let dir = test_dir();
-    seed_profile_db(dir.path(), true, Some(utc(2026, 7, 12, 10, 0)));
+    seed_profile_db(dir.path(), true, Some(base_at()));
     dir
 }
 
@@ -167,7 +245,7 @@ fn enabled_store(
 ) -> SqliteStore {
     let store = test_store();
     store
-        .set_config_value(KEY_BACKUP_ENABLED, "true")
+        .set_config_value(KEY_BACKUP_ENABLED, BACKUP_ENABLED_VALUE)
         .expect("enable");
     set_last_mutation(&store, last_mutation);
     if let Some(at) = last_export {
@@ -196,7 +274,7 @@ fn seed_profile_db(profile_dir: &Path, backup_enabled: bool, last_mutation: Opti
     let store = test_store();
     if backup_enabled {
         store
-            .set_config_value(KEY_BACKUP_ENABLED, "true")
+            .set_config_value(KEY_BACKUP_ENABLED, BACKUP_ENABLED_VALUE)
             .expect("enable");
     }
     set_last_mutation(&store, last_mutation);
@@ -226,14 +304,14 @@ fn config_value(store: &SqliteStore, key: &str) -> Option<String> {
 /// `noon_at()`. Panics when the archive cannot be built.
 fn target_with_newer_backup() -> MockBackupTarget {
     MockBackupTarget::available()
-        .with_meta(Some(remote_meta(Some(utc(2026, 7, 12, 12, 0)))))
-        .with_download(valid_backup_zip(Some(utc(2026, 7, 12, 12, 0))))
+        .with_meta(Some(remote_meta(Some(noon_at()))))
+        .with_download(valid_backup_zip(Some(noon_at())))
 }
 
 /// Writes a backup archive with `last_mutation` at `stamp` to [`IMPORT_ZIP_NAME`] in `dir` and
 /// returns that path. Panics when the write fails.
 fn write_import_zip(dir: &Path, stamp: DateTime<Utc>) -> std::path::PathBuf {
-    let zip_path = dir.join("import.zip");
+    let zip_path = dir.join(IMPORT_ZIP_NAME);
     std::fs::write(&zip_path, valid_backup_zip(Some(stamp))).expect("write");
     zip_path
 }
@@ -243,7 +321,7 @@ fn write_import_zip(dir: &Path, stamp: DateTime<Utc>) -> std::path::PathBuf {
 /// Panics when the directory or the archive cannot be written.
 fn dir_with_import_zip() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = test_dir();
-    let zip_path = write_import_zip(dir.path(), utc(2026, 7, 12, 9, 0));
+    let zip_path = write_import_zip(dir.path(), earlier_at());
     (dir, zip_path)
 }
 
@@ -259,7 +337,7 @@ fn assert_restore_skipped(dir: &Path, target: &MockBackupTarget, reason: Restore
 /// The export records its outcome in `store`. Panics when the export fails.
 fn export_now_at_noon(store: &SqliteStore, target: &MockBackupTarget) -> ExportOutcome {
     let work = test_dir();
-    export_now(store, target, work.path(), utc(2026, 7, 12, 12, 0)).expect("export")
+    export_now(store, target, work.path(), noon_at()).expect("export")
 }
 
 #[test]
@@ -310,13 +388,13 @@ fn set_backup_enabled_requires_a_connected_target_to_enable() {
     set_backup_enabled(&store, &MockBackupTarget::available(), true).expect("enable");
     assert_eq!(
         config_value(&store, KEY_BACKUP_ENABLED).as_deref(),
-        Some("true")
+        Some(BACKUP_ENABLED_VALUE)
     );
 
     set_backup_enabled(&store, &MockBackupTarget::unavailable(), false).expect("disable");
     assert_eq!(
         config_value(&store, KEY_BACKUP_ENABLED).as_deref(),
-        Some("false")
+        Some(BACKUP_DISABLED_VALUE)
     );
 }
 
@@ -328,7 +406,7 @@ fn export_now_rejects_an_unavailable_target() {
         &store,
         &MockBackupTarget::unavailable(),
         work.path(),
-        utc(2026, 7, 12, 12, 0),
+        noon_at(),
     )
     .expect_err("must reject");
     assert!(matches!(err, AppError::Validation(_)), "got: {err}");
@@ -336,9 +414,9 @@ fn export_now_rejects_an_unavailable_target() {
 
 #[test]
 fn export_now_skips_and_warns_when_the_remote_backup_is_newer() {
-    let store = enabled_store(Some(utc(2026, 7, 12, 10, 0)), None);
+    let store = enabled_store(Some(base_at()), None);
     let target =
-        MockBackupTarget::available().with_meta(Some(remote_meta(Some(utc(2026, 7, 12, 11, 0)))));
+        MockBackupTarget::available().with_meta(Some(remote_meta(Some(remote_newer_at()))));
 
     let outcome = export_now_at_noon(&store, &target);
 
@@ -348,7 +426,7 @@ fn export_now_skips_and_warns_when_the_remote_backup_is_newer() {
         "nothing may be uploaded"
     );
     let error = config_value(&store, KEY_LAST_BACKUP_ERROR).expect("warning recorded");
-    assert!(error.contains("restart to pull"), "got: {error}");
+    assert!(error.contains(super::STALE_WRITER_WARNING), "got: {error}");
     assert_eq!(
         config_value(&store, KEY_LAST_EXPORT_AT),
         None,
@@ -358,15 +436,13 @@ fn export_now_skips_and_warns_when_the_remote_backup_is_newer() {
 
 #[test_case(None ; "no_remote_backup")]
 #[test_case(Some(None) ; "remote_never_mutated")]
-#[test_case(Some(Some(utc(2026, 7, 12,9, 0))) ; "remote_older")]
-#[test_case(Some(Some(utc(2026, 7, 12,10, 0))) ; "remote_equal")]
-// Three distinct fixtures: no remote file / remote without last_mutation /
-// remote at T — mirrors `RemoteBackupMeta::last_mutation` being optional.
+#[test_case(Some(Some(earlier_at())) ; "remote_older")]
+#[test_case(Some(Some(base_at())) ; "remote_equal")]
+// Two levels of `Option` mirror `RemoteBackupMeta`: the outer `None` is no remote file, and the
+// inner `None` is no `last_mutation`.
 #[allow(clippy::option_option)]
-fn export_now_uploads_over_an_older_or_absent_backup(
-    remote_mutation: Option<Option<DateTime<Utc>>>,
-) {
-    let store = enabled_store(Some(utc(2026, 7, 12, 10, 0)), None);
+fn export_now_uploads_unless_the_remote_is_newer(remote_mutation: Option<Option<DateTime<Utc>>>) {
+    let store = enabled_store(Some(base_at()), None);
     store
         .set_config_value(KEY_LAST_BACKUP_ERROR, "previous failure")
         .expect("seed error");
@@ -380,7 +456,7 @@ fn export_now_uploads_over_an_older_or_absent_backup(
         let (zip_bytes, meta) = &u[0];
         assert_eq!(
             meta.last_mutation,
-            Some(utc(2026, 7, 12, 10, 0)),
+            Some(base_at()),
             "meta mirrors the local database"
         );
         assert_eq!(meta.schema_version, migrations::current_version());
@@ -390,7 +466,7 @@ fn export_now_uploads_over_an_older_or_absent_backup(
     });
     assert_eq!(
         config_value(&store, KEY_LAST_EXPORT_AT).as_deref(),
-        Some(utc(2026, 7, 12, 12, 0).to_rfc3339().as_str()),
+        Some(noon_at().to_rfc3339().as_str()),
         "export stamped"
     );
     assert_eq!(
@@ -404,57 +480,50 @@ fn export_now_uploads_over_an_older_or_absent_backup(
 /// Returns the error and the store, which holds the recorded error. Panics when the export
 /// succeeds.
 fn run_failing_export(target: &MockBackupTarget) -> (AppError, SqliteStore) {
-    let store = enabled_store(Some(utc(2026, 7, 12, 10, 0)), None);
+    let store = enabled_store(Some(base_at()), None);
     let work = test_dir();
-    let err =
-        export_now(&store, target, work.path(), utc(2026, 7, 12, 12, 0)).expect_err("must fail");
+    let err = export_now(&store, target, work.path(), noon_at()).expect_err("must fail");
     (err, store)
 }
 
-#[test]
-fn export_now_records_an_upload_failure_and_propagates_it() {
-    let target = MockBackupTarget::available().with_upload_error("drive said no");
+#[test_case(|| MockBackupTarget::available().with_upload_error("drive said no"), "drive said no" ; "upload_fails")]
+#[test_case(|| MockBackupTarget::available().with_meta_error("probe timeout"), "probe timeout" ; "probe_fails")]
+fn export_now_records_and_propagates_a_failure(make_target: fn() -> MockBackupTarget, msg: &str) {
+    let target = make_target();
     let (err, store) = run_failing_export(&target);
-    assert!(err.to_string().contains("drive said no"), "got: {err}");
+    assert!(err.to_string().contains(msg), "got: {err}");
     let recorded = config_value(&store, KEY_LAST_BACKUP_ERROR).expect("error recorded");
-    assert!(recorded.contains("drive said no"), "got: {recorded}");
-}
-
-#[test]
-fn export_now_records_a_freshness_probe_failure() {
-    let target = MockBackupTarget::available().with_meta_error("probe timeout");
-    let (err, _store) = run_failing_export(&target);
-    assert!(err.to_string().contains("probe timeout"), "got: {err}");
-    assert!(
-        target.with_uploads(<[_]>::is_empty),
-        "must not upload blind"
-    );
+    assert!(recorded.contains(msg), "got: {recorded}");
+    assert!(target.with_uploads(<[_]>::is_empty), "nothing uploaded");
 }
 
 #[test_case(|| {
     let store = test_store();
-    set_last_mutation(&store, Some(utc(2026, 7, 12, 10, 0)));
+    set_last_mutation(&store, Some(base_at()));
     (store, MockBackupTarget::available())
 } ; "backup_disabled")]
 #[test_case(|| {
-    let store = enabled_store(Some(utc(2026, 7, 12, 10, 0)), None);
+    let store = enabled_store(Some(base_at()), None);
     (store, MockBackupTarget::unavailable())
 } ; "target_unavailable")]
+#[test_case(|| (test_store(), MockBackupTarget::unavailable()) ; "backup_disabled_and_target_unavailable")]
 #[allow(clippy::needless_pass_by_value)]
 fn maybe_export_skips_when_preconditions_fail(make_pair: fn() -> (SqliteStore, MockBackupTarget)) {
     let (store, target) = make_pair();
     let work = test_dir();
-    let outcome =
-        maybe_export(&store, &target, work.path(), utc(2026, 7, 12, 12, 0)).expect("gate");
+    let outcome = maybe_export(&store, &target, work.path(), noon_at()).expect("gate");
     assert_eq!(outcome, None);
     assert!(target.with_uploads(<[_]>::is_empty));
 }
 
 #[test_case(None, None, None ; "never_mutated_never_exported")]
-#[test_case(Some(utc(2026, 7, 12,9, 0)), Some(utc(2026, 7, 12,10, 0)), None ; "clean_since_export")]
-#[test_case(Some(utc(2026, 7, 12,10, 3)), Some(utc(2026, 7, 12,10, 0)), None ; "dirty_but_interval_not_elapsed")]
-#[test_case(Some(utc(2026, 7, 12,10, 3)), None, Some(ExportOutcome::Uploaded) ; "dirty_never_exported")]
-#[test_case(Some(utc(2026, 7, 12,10, 3)), Some(utc(2026, 7, 12,9, 55)), Some(ExportOutcome::Uploaded) ; "dirty_and_elapsed")]
+#[test_case(None, Some(base_at()), None ; "never_mutated_but_exported")]
+#[test_case(Some(earlier_at()), Some(base_at()), None ; "clean_since_export")]
+#[test_case(Some(base_at()), Some(base_at()), None ; "mutated_at_the_export_instant")]
+#[test_case(Some(gate_mutation_at()), Some(inside_interval()), None ; "dirty_but_interval_not_elapsed")]
+#[test_case(Some(gate_mutation_at()), None, Some(ExportOutcome::Uploaded) ; "dirty_never_exported")]
+#[test_case(Some(gate_mutation_at()), Some(long_before_interval()), Some(ExportOutcome::Uploaded) ; "dirty_and_elapsed")]
+#[test_case(Some(gate_mutation_at()), Some(one_interval_ago()), Some(ExportOutcome::Uploaded) ; "dirty_and_exactly_elapsed")]
 #[allow(clippy::needless_pass_by_value)]
 fn maybe_export_gate_matrix(
     last_mutation: Option<DateTime<Utc>>,
@@ -465,8 +534,7 @@ fn maybe_export_gate_matrix(
     let target = MockBackupTarget::available();
     let work = test_dir();
 
-    let outcome =
-        maybe_export(&store, &target, work.path(), utc(2026, 7, 12, 10, 4)).expect("gate");
+    let outcome = maybe_export(&store, &target, work.path(), gate_now()).expect("gate");
 
     assert_eq!(outcome, expected);
     assert_eq!(
@@ -478,10 +546,12 @@ fn maybe_export_gate_matrix(
 #[test_case("1", Some(ExportOutcome::Uploaded) ; "short_interval_elapsed")]
 #[test_case("abc", None ; "nonsense_falls_back_to_default")]
 #[test_case("0", None ; "zero_falls_back_to_default")]
+#[test_case("2", Some(ExportOutcome::Uploaded) ; "interval_exactly_elapsed")]
+#[test_case("3", None ; "interval_not_yet_elapsed")]
 #[allow(clippy::needless_pass_by_value)]
 fn maybe_export_honours_the_configured_interval(raw: &str, expected: Option<ExportOutcome>) {
-    // Dirty at 10:03, exported at 10:00, now 10:02 + 2 minutes elapsed.
-    let store = enabled_store(Some(utc(2026, 7, 12, 10, 1)), Some(utc(2026, 7, 12, 10, 0)));
+    // Dirty at `changed_after_base_at()`, exported at `base_at()`, checked at `dirty_check_now()`.
+    let store = enabled_store(Some(changed_after_base_at()), Some(base_at()));
     store
         .set_config_value(KEY_BACKUP_INTERVAL_MINUTES, raw)
         .expect("interval");
@@ -491,14 +561,18 @@ fn maybe_export_honours_the_configured_interval(raw: &str, expected: Option<Expo
         &store,
         &MockBackupTarget::available(),
         work.path(),
-        utc(2026, 7, 12, 10, 2),
+        dirty_check_now(),
     )
     .expect("gate");
     assert_eq!(outcome, expected);
 }
 
-#[test_case(Some(utc(2026, 7, 12, 10, 1)), Some(utc(2026, 7, 12, 10, 0)), Some(ExportOutcome::Uploaded) ; "dirty_exports")]
-#[test_case(Some(utc(2026, 7, 12, 9, 0)), Some(utc(2026, 7, 12, 10, 0)), None ; "clean_skips")]
+#[test_case(None, None, None ; "never_mutated_never_exported")]
+#[test_case(None, Some(base_at()), None ; "never_mutated_after_export")]
+#[test_case(Some(changed_after_base_at()), None, Some(ExportOutcome::Uploaded) ; "dirty_never_exported")]
+#[test_case(Some(changed_after_base_at()), Some(base_at()), Some(ExportOutcome::Uploaded) ; "dirty_exports")]
+#[test_case(Some(earlier_at()), Some(base_at()), None ; "clean_skips")]
+#[test_case(Some(base_at()), Some(base_at()), None ; "mutated_at_the_export_instant")]
 #[allow(clippy::needless_pass_by_value)]
 fn export_if_dirty_ignores_the_interval_but_keeps_the_dirty_gate(
     last_mutation: Option<DateTime<Utc>>,
@@ -511,7 +585,7 @@ fn export_if_dirty_ignores_the_interval_but_keeps_the_dirty_gate(
         &store,
         &MockBackupTarget::available(),
         work.path(),
-        utc(2026, 7, 12, 10, 2),
+        dirty_check_now(),
     )
     .expect("gate");
     assert_eq!(outcome, expected);
@@ -520,7 +594,7 @@ fn export_if_dirty_ignores_the_interval_but_keeps_the_dirty_gate(
 #[test]
 fn start_backup_timer_exports_on_its_poll_cadence() {
     let store: Arc<dyn crate::traits::storage::Store + Send + Sync> =
-        Arc::new(enabled_store(Some(utc(2026, 7, 12, 10, 0)), None));
+        Arc::new(enabled_store(Some(base_at()), None));
     let target = Arc::new(MockBackupTarget::available());
     let work = test_dir();
 
@@ -529,15 +603,15 @@ fn start_backup_timer_exports_on_its_poll_cadence() {
         target: target.clone(),
         profile_dir: work.path().to_path_buf(),
     };
-    start_backup_timer(move || Some(context.clone()), Duration::from_millis(20));
+    start_backup_timer(move || Some(context.clone()), POLL_CADENCE);
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + WAIT_DEADLINE;
     while target.with_uploads(<[_]>::is_empty) {
         assert!(
             std::time::Instant::now() < deadline,
             "timer never exported within the deadline"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(POLL_SLEEP);
     }
 }
 
@@ -547,13 +621,15 @@ fn backup_timer_tick_skips_when_no_context_resolves() {
     super::backup_timer_tick(None, test_now());
 }
 
-#[test_case(Some(utc(2026, 7, 12,10, 1)), 1 ; "flushes_a_dirty_database")]
-#[test_case(Some(utc(2026, 7, 12,9, 0)), 0 ; "skips_a_clean_database")]
+#[test_case(Some(changed_after_base_at()), 1 ; "flushes_a_dirty_database")]
+#[test_case(Some(earlier_at()), 0 ; "skips_a_clean_database")]
+#[test_case(Some(base_at()), 0 ; "mutated_at_the_export_instant")]
+#[test_case(None, 0 ; "never_mutated")]
 fn export_on_exit_flushes_only_a_dirty_database(
     last_mutation: Option<DateTime<Utc>>,
     expected_uploads: usize,
 ) {
-    let store = Arc::new(enabled_store(last_mutation, Some(utc(2026, 7, 12, 10, 0))));
+    let store = Arc::new(enabled_store(last_mutation, Some(base_at())));
     let target = Arc::new(MockBackupTarget::available());
     let work = test_dir();
 
@@ -561,7 +637,7 @@ fn export_on_exit_flushes_only_a_dirty_database(
         store,
         target.clone(),
         work.path().to_path_buf(),
-        Duration::from_secs(10),
+        EXIT_TIMEOUT,
         test_now(),
     );
 
@@ -570,9 +646,9 @@ fn export_on_exit_flushes_only_a_dirty_database(
 
 #[test]
 fn export_on_exit_warns_but_skips_when_the_remote_is_newer() {
-    let store = Arc::new(enabled_store(Some(utc(2026, 7, 12, 10, 0)), None));
+    let store = Arc::new(enabled_store(Some(base_at()), None));
     let target = Arc::new(
-        MockBackupTarget::available().with_meta(Some(remote_meta(Some(utc(2026, 7, 12, 11, 0))))),
+        MockBackupTarget::available().with_meta(Some(remote_meta(Some(remote_newer_at())))),
     );
     let work = test_dir();
 
@@ -580,7 +656,7 @@ fn export_on_exit_warns_but_skips_when_the_remote_is_newer() {
         store.clone(),
         target.clone(),
         work.path().to_path_buf(),
-        Duration::from_secs(10),
+        EXIT_TIMEOUT,
         test_now(),
     );
 
@@ -589,16 +665,19 @@ fn export_on_exit_warns_but_skips_when_the_remote_is_newer() {
         "guard holds on exit too"
     );
     let warning = config_value(&store, KEY_LAST_BACKUP_ERROR).expect("warning recorded");
-    assert!(warning.contains("restart to pull"), "got: {warning}");
+    assert!(
+        warning.contains(super::STALE_WRITER_WARNING),
+        "got: {warning}"
+    );
 }
 
 #[test]
 fn export_on_exit_gives_up_after_the_timeout() {
     let store = Arc::new(enabled_store(
-        Some(utc(2026, 7, 12, 10, 1)),
-        Some(utc(2026, 7, 12, 10, 0)),
+        Some(changed_after_base_at()),
+        Some(base_at()),
     ));
-    let target = Arc::new(MockBackupTarget::available().with_meta_delay(Duration::from_secs(5)));
+    let target = Arc::new(MockBackupTarget::available().with_meta_delay(STUCK_PROBE_DELAY));
     let work = test_dir();
 
     let started = std::time::Instant::now();
@@ -606,12 +685,12 @@ fn export_on_exit_gives_up_after_the_timeout() {
         store,
         target.clone(),
         work.path().to_path_buf(),
-        Duration::from_millis(50),
+        STUCK_EXIT_TIMEOUT,
         test_now(),
     );
 
     assert!(
-        started.elapsed() < Duration::from_secs(1),
+        started.elapsed() < EXIT_BUDGET,
         "exit must not wait for a stuck export"
     );
     assert!(
@@ -620,38 +699,28 @@ fn export_on_exit_gives_up_after_the_timeout() {
     );
 }
 
-// Opt-in is a per-database flag: an opted-out flag *or* an empty profile dir
-// (no flag at all) both read as "disabled" → skip.
-#[test_case(true ; "when_the_profile_never_opted_in")]
-#[test_case(false ; "a_missing_local_database_too")]
-fn restore_check_skips_a_disabled_database(opted_out_flag: bool) {
-    let dir = test_dir();
-    if opted_out_flag {
-        seed_profile_db(dir.path(), false, Some(utc(2026, 7, 12, 9, 0)));
-    }
-    let target =
-        MockBackupTarget::available().with_meta(Some(remote_meta(Some(utc(2026, 7, 12, 12, 0)))));
-    assert_restore_skipped(dir.path(), &target, RestoreSkipReason::BackupDisabled);
-}
-
-#[test_case(MockBackupTarget::unavailable, false, RestoreSkipReason::NotConnected ; "no_credentials")]
-#[test_case(MockBackupTarget::available, true, RestoreSkipReason::NoRemoteBackup ; "no_remote_backup")]
-#[test_case(|| MockBackupTarget::available().with_meta_error("offline"), true, RestoreSkipReason::ProbeFailed ; "probe_fails")]
+// Opt-in is a per-database flag: a profile with no flag, or with no local database, both read as
+// disabled.
+#[test_case(MockBackupTarget::unavailable, None, RestoreSkipReason::NotConnected ; "no_credentials")]
+#[test_case(MockBackupTarget::available, Some(true), RestoreSkipReason::NoRemoteBackup ; "no_remote_backup")]
+#[test_case(|| MockBackupTarget::available().with_meta_error("offline"), Some(true), RestoreSkipReason::ProbeFailed ; "probe_fails")]
+#[test_case(|| MockBackupTarget::available().with_meta(Some(remote_meta(Some(noon_at())))), Some(false), RestoreSkipReason::BackupDisabled ; "never_opted_in_profile")]
+#[test_case(|| MockBackupTarget::available().with_meta(Some(remote_meta(Some(noon_at())))), None, RestoreSkipReason::BackupDisabled ; "missing_local_database")]
 fn restore_check_skips(
     make_target: fn() -> MockBackupTarget,
-    seed: bool,
+    backup_enabled: Option<bool>,
     reason: RestoreSkipReason,
 ) {
     let dir = test_dir();
-    if seed {
-        seed_profile_db(dir.path(), true, Some(utc(2026, 7, 12, 9, 0)));
+    if let Some(enabled) = backup_enabled {
+        seed_profile_db(dir.path(), enabled, Some(earlier_at()));
     }
     let target = make_target();
     assert_restore_skipped(dir.path(), &target, reason);
 }
 
-#[test_case(Some(utc(2026, 7, 12,9, 0)) ; "remote_older")]
-#[test_case(Some(utc(2026, 7, 12,10, 0)) ; "remote_equal")]
+#[test_case(Some(earlier_at()) ; "remote_older")]
+#[test_case(Some(base_at()) ; "remote_equal")]
 #[test_case(None ; "remote_never_mutated")]
 fn restore_check_keeps_a_fresh_local_database(remote_mutation: Option<DateTime<Utc>>) {
     let dir = seeded_dir_10h();
@@ -660,12 +729,12 @@ fn restore_check_keeps_a_fresh_local_database(remote_mutation: Option<DateTime<U
     assert_restore_skipped(dir.path(), &target, RestoreSkipReason::LocalFresh);
     assert_eq!(
         archive::read_local_last_mutation(&dir.path().join(DB_ENTRY_NAME)),
-        Some(utc(2026, 7, 12, 10, 0)),
+        Some(base_at()),
         "local database untouched"
     );
 }
 
-#[test_case(Some(utc(2026, 7, 12,10, 0)); "local_mutated")]
+#[test_case(Some(base_at()); "local_mutated")]
 #[test_case(None; "local_never_mutated")]
 fn restore_check_restores_with_varying_local_state(local_mutation: Option<DateTime<Utc>>) {
     let dir = test_dir();
@@ -679,33 +748,44 @@ fn restore_check_restores_with_varying_local_state(local_mutation: Option<DateTi
     let db = dir.path().join(DB_ENTRY_NAME);
     assert_eq!(
         archive::read_local_last_mutation(&db),
-        Some(utc(2026, 7, 12, 12, 0)),
+        Some(noon_at()),
         "backup swapped in"
     );
-    if local_mutation.is_some() {
-        let safety = dir.path().join(format!("{DB_ENTRY_NAME}.pre-restore"));
-        assert_eq!(
-            archive::read_local_last_mutation(&safety),
-            local_mutation,
-            "replaced database kept as the safety copy"
-        );
-    }
+    let safety = dir
+        .path()
+        .join(format!("{DB_ENTRY_NAME}{PRE_RESTORE_SUFFIX}"));
+    assert!(safety.is_file(), "safety copy written");
+    assert_eq!(
+        archive::read_local_last_mutation(&safety),
+        local_mutation,
+        "replaced database kept as the safety copy"
+    );
 }
 
 #[test_case(|| {
     // A directory squatting on the safety-copy path makes the swap fail after verification.
     let dir = seeded_dir_10h();
-    std::fs::create_dir(dir.path().join(format!("{DB_ENTRY_NAME}.pre-restore")))
-        .expect("squatting dir");
+    std::fs::create_dir(
+        dir.path()
+            .join(format!("{DB_ENTRY_NAME}{PRE_RESTORE_SUFFIX}")),
+    )
+    .expect("squatting dir");
     let target = target_with_newer_backup();
     (dir, target)
 }, "safety copy" ; "swap_fails")]
 #[test_case(|| {
     let dir = seeded_dir_10h();
     let target =
-        MockBackupTarget::available().with_meta(Some(remote_meta(Some(utc(2026, 7, 12, 12, 0)))));
+        MockBackupTarget::available().with_meta(Some(remote_meta(Some(noon_at()))));
     (dir, target)
 }, "download failed" ; "download_fails")]
+#[test_case(|| {
+    let dir = seeded_dir_10h();
+    let target = MockBackupTarget::available()
+        .with_meta(Some(remote_meta(Some(noon_at()))))
+        .with_download(b"corrupt".to_vec());
+    (dir, target)
+}, "not a valid backup archive" ; "verification_fails")]
 #[allow(clippy::needless_pass_by_value)] // fn-pointer args cannot be borrowed; test_case passes by value
 fn restore_check_fails_closed_leaving_db_untouched(
     make_pair: fn() -> (tempfile::TempDir, MockBackupTarget),
@@ -719,42 +799,22 @@ fn restore_check_fails_closed_leaving_db_untouched(
     );
     assert_eq!(
         archive::read_local_last_mutation(&dir.path().join(DB_ENTRY_NAME)),
-        Some(utc(2026, 7, 12, 10, 0)),
-        "local database untouched"
-    );
-}
-
-#[test]
-fn restore_check_fails_closed_when_verification_fails() {
-    let dir = seeded_dir_10h();
-    let target = MockBackupTarget::available()
-        .with_meta(Some(remote_meta(Some(utc(2026, 7, 12, 12, 0)))))
-        .with_download(b"corrupt".to_vec());
-
-    let outcome = restore_check(dir.path(), &target, test_now());
-
-    assert!(
-        matches!(outcome, RestoreOutcome::Failed(_)),
-        "got: {outcome:?}"
-    );
-    assert_eq!(
-        archive::read_local_last_mutation(&dir.path().join(DB_ENTRY_NAME)),
-        Some(utc(2026, 7, 12, 10, 0)),
+        Some(base_at()),
         "local database untouched"
     );
     // `is_file`, not `exists`: the swap_fails row puts a directory on this path.
     assert!(
         !dir.path()
-            .join(format!("{DB_ENTRY_NAME}.pre-restore"))
-            .exists(),
-        "no swap happened"
+            .join(format!("{DB_ENTRY_NAME}{PRE_RESTORE_SUFFIX}"))
+            .is_file(),
+        "no safety copy written"
     );
 }
 
 #[test]
 fn export_to_file_writes_a_verifiable_archive() {
     let store = test_store();
-    set_last_mutation(&store, Some(utc(2026, 7, 12, 10, 0)));
+    set_last_mutation(&store, Some(base_at()));
     let dir = test_dir();
     let dest = dir.path().join("my-backup.zip");
 
@@ -769,12 +829,12 @@ fn export_to_file_writes_a_verifiable_archive() {
 fn stage_import_verifies_stamps_and_stages_the_archive() {
     let (dir, zip_path) = dir_with_import_zip();
 
-    stage_import(&zip_path, dir.path(), utc(2026, 7, 12, 14, 0)).expect("stage");
+    stage_import(&zip_path, dir.path(), staged_at()).expect("stage");
 
     let pending = dir.path().join(PENDING_IMPORT);
     assert_eq!(
         archive::read_local_last_mutation(&pending),
-        Some(utc(2026, 7, 12, 14, 0)),
+        Some(staged_at()),
         "staged database is stamped as the newest state"
     );
 }
@@ -782,10 +842,10 @@ fn stage_import_verifies_stamps_and_stages_the_archive() {
 #[test]
 fn stage_import_rejects_a_bad_archive_without_staging() {
     let dir = test_dir();
-    let zip_path = dir.path().join("import.zip");
+    let zip_path = dir.path().join(IMPORT_ZIP_NAME);
     std::fs::write(&zip_path, b"corrupt").expect("write");
 
-    stage_import(&zip_path, dir.path(), utc(2026, 7, 12, 14, 0)).expect_err("must reject");
+    stage_import(&zip_path, dir.path(), staged_at()).expect_err("must reject");
     assert!(!dir.path().join(PENDING_IMPORT).exists(), "nothing staged");
 }
 
@@ -794,9 +854,9 @@ fn stage_import_fails_when_a_directory_squats_on_the_staging_path() {
     let (dir, zip_path) = dir_with_import_zip();
     std::fs::create_dir(dir.path().join(PENDING_IMPORT)).expect("squatting dir");
 
-    let err = stage_import(&zip_path, dir.path(), utc(2026, 7, 12, 14, 0)).expect_err("must fail");
+    let err = stage_import(&zip_path, dir.path(), staged_at()).expect_err("must fail");
     assert!(
-        err.to_string().contains("previously staged import"),
+        err.to_string().contains("could not stage import"),
         "got: {err}"
     );
 }
@@ -816,14 +876,14 @@ fn stage_import_rejects_a_database_it_cannot_stamp() {
     )
     .expect("insert");
     drop(conn);
-    let zip_path = dir.path().join("import.zip");
+    let zip_path = dir.path().join(IMPORT_ZIP_NAME);
     std::fs::write(
         &zip_path,
         zip_with_entries(&[(DB_ENTRY_NAME, &std::fs::read(&raw).expect("read"))]),
     )
     .expect("write");
 
-    let err = stage_import(&zip_path, dir.path(), utc(2026, 7, 12, 14, 0)).expect_err("must fail");
+    let err = stage_import(&zip_path, dir.path(), staged_at()).expect_err("must fail");
     assert!(err.to_string().contains("could not stamp"), "got: {err}");
     assert!(!dir.path().join(PENDING_IMPORT).exists(), "nothing staged");
 }
@@ -832,12 +892,12 @@ fn stage_import_rejects_a_database_it_cannot_stamp() {
 fn stage_import_replaces_a_previously_staged_import() {
     let (dir, zip_path) = dir_with_import_zip();
 
-    stage_import(&zip_path, dir.path(), utc(2026, 7, 12, 14, 0)).expect("first stage");
-    stage_import(&zip_path, dir.path(), utc(2026, 7, 12, 15, 0)).expect("second stage");
+    stage_import(&zip_path, dir.path(), staged_at()).expect("first stage");
+    stage_import(&zip_path, dir.path(), restaged_at()).expect("second stage");
 
     assert_eq!(
         archive::read_local_last_mutation(&dir.path().join(PENDING_IMPORT)),
-        Some(utc(2026, 7, 12, 15, 0)),
+        Some(restaged_at()),
         "second staging wins"
     );
 }
@@ -845,9 +905,9 @@ fn stage_import_replaces_a_previously_staged_import() {
 #[test]
 fn apply_pending_import_swaps_once_and_reports_honestly() {
     let dir = test_dir();
-    seed_profile_db(dir.path(), false, Some(utc(2026, 7, 12, 10, 0)));
-    let zip_path = write_import_zip(dir.path(), utc(2026, 7, 12, 9, 0));
-    stage_import(&zip_path, dir.path(), utc(2026, 7, 12, 14, 0)).expect("stage");
+    seed_profile_db(dir.path(), false, Some(base_at()));
+    let zip_path = write_import_zip(dir.path(), earlier_at());
+    stage_import(&zip_path, dir.path(), staged_at()).expect("stage");
 
     assert!(
         apply_pending_import(dir.path()).expect("apply"),
@@ -856,12 +916,15 @@ fn apply_pending_import_swaps_once_and_reports_honestly() {
     let db = dir.path().join(DB_ENTRY_NAME);
     assert_eq!(
         archive::read_local_last_mutation(&db),
-        Some(utc(2026, 7, 12, 14, 0)),
+        Some(staged_at()),
         "import applied"
     );
     assert_eq!(
-        archive::read_local_last_mutation(&dir.path().join(format!("{DB_ENTRY_NAME}.pre-restore"))),
-        Some(utc(2026, 7, 12, 10, 0)),
+        archive::read_local_last_mutation(
+            &dir.path()
+                .join(format!("{DB_ENTRY_NAME}{PRE_RESTORE_SUFFIX}"))
+        ),
+        Some(base_at()),
         "replaced database kept"
     );
 

@@ -14,10 +14,14 @@ use crate::error::AppError;
 use crate::scheduler::engine::DefaultScheduler;
 use crate::services::sync::{get_sync_status, sync_now, SyncOutcome};
 use crate::test_support::calendar::{make_event, MockCalendarSync};
+use crate::test_support::TestClock;
 use crate::test_support::{test_now, test_store};
 use crate::traits::storage::{ConfigStore, ExternalEventStore, GoogleAuthStore};
 
 use super::test_util::make_trigger;
+
+const MIRROR_LOOKBACK_DAYS: i64 = 8;
+const MIRROR_LOOKAHEAD_DAYS: i64 = 31;
 
 fn call_sync_now(
     store: &Arc<SqliteStore>,
@@ -26,7 +30,7 @@ fn call_sync_now(
 ) -> Result<SyncOutcome, AppError> {
     let scheduler = DefaultScheduler;
     let trigger = make_trigger(store);
-    sync_now(store.as_ref(), sync, &scheduler, &trigger, now)
+    sync_now(store.as_ref(), sync, &scheduler, &trigger, now, &TestClock)
 }
 
 /// Runs `sync_now` and panics when it fails or when the push leg reports any pushed item.
@@ -80,7 +84,10 @@ fn sync_now_pulls_pushes_and_records_bookkeeping() {
     run_sync_now_ok_no_push(&store, &sync, now);
 
     let mirrored = store
-        .get_external_events_in_range(now - Duration::days(8), now + Duration::days(31))
+        .get_external_events_in_range(
+            now - Duration::days(MIRROR_LOOKBACK_DAYS),
+            now + Duration::days(MIRROR_LOOKAHEAD_DAYS),
+        )
         .expect("get events");
     assert_eq!(mirrored.len(), 1, "mirror row must exist after sync_now");
 
