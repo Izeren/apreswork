@@ -107,6 +107,10 @@ jobs:
       - name: Swarm tooling tests
         run: python3 scripts/swarm/test_swarm.py
 
+      # Runs here, not in a hook: it judges the whole pull request, not each commit.
+      - name: Swarm review gate
+        run: python3 scripts/swarm/ledger.py gate
+
   coverage:
     name: Coverage
     runs-on: ubuntu-24.04

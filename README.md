@@ -89,9 +89,9 @@ bash scripts/coverage.sh                        # Rust coverage against a ratche
 
 `lefthook` installs the pre-commit hooks on `npm install`: rustfmt, clippy, eslint,
 prettier, svelte-check, licence headers, a file-length cap, the Tauri invoke contract
-check, gitleaks, and the swarm review gate. The gate (`.quality/gate.json`) requires
-every changed source file to carry a recorded review in `.quality/ledger.json`. The
-reviewing agents are defined outside this repository, so on a fresh clone set `mode`
+check and gitleaks. CI runs the swarm review gate on each pull request. The gate
+(`.quality/gate.json`) requires every source file in scope to carry a recorded review
+in `.quality/ledger.json`. The reviewing agents are defined outside this repository, so on a fresh clone set `mode`
 to anything other than `enforce` to make the gate advisory. `gitleaks` must be
 installed, either on `PATH` or at `~/go/bin/gitleaks`.
 
