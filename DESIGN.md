@@ -65,6 +65,7 @@ src-tauri/src/
     scheduling.rs              # Scheduler trait, ScheduleInput, ScheduleResult, WarningKind, scheduling_order (shared comparator)
     calendar_sync.rs           # CalendarSync trait (item-level #[allow] — "Sync" conflicts with std); AuthStatus, ExternalCalendar, ExternalEvent, SyncOp, SyncOpResult, RemoteChunkEvent, ChunkEventPayload, UserEventPayload
     backup.rs                  # BackupTarget trait + RemoteBackupMeta (freshness probe/upload/download)
+    clock.rs                   # ClockProvider trait + SystemClock (the wall clock)
 
   db/
     mod.rs
@@ -790,6 +791,10 @@ trait BackupTarget: Send + Sync {
 ```
 
 ---
+
+### 4.5 Clock (`traits/clock.rs`)
+
+`ClockProvider::now` gives the current instant. `SystemClock` is the real implementation. The composition root (`lib.rs::run`) constructs it and passes `clock.now()` to startup activation and to the exit backup. Services continue to take `now` as an argument.
 
 ## 5. Service Layer
 

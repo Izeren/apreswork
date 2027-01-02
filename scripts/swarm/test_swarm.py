@@ -28,6 +28,11 @@ FINDERS = {
                    "agents": ["code-smell-nitpicker", "doc-slop-reviewer"]}}
 
 
+def sited(finding: dict) -> dict:
+    """The finding with a line range, for a test that is not about the range."""
+    return {"lines": [[1, 1]], **finding}
+
+
 def make_repo(tmp: Path, mode="warn") -> Path:
     subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
     subprocess.run(["git", "config", "user.email", "t@test"], cwd=tmp, check=True)
@@ -57,7 +62,11 @@ class RepoCase(unittest.TestCase):
         return rel
 
     def log(self, rel, agent, findings, now=ISO) -> Path:
-        L.log(self.root, rel, agent, {"findings": findings}, now)
+        """The looks of one finder in one round: a look that logs `findings`, then a
+        look that finds nothing, which closes the looks."""
+        L.log(self.root, rel, agent, {"findings": [sited(f) for f in findings]}, now)
+        if findings:
+            L.log(self.root, rel, agent, {"findings": []}, now)
         state = "unverified" if findings else "verified"
         return L.payload_path(self.root, agent, rel, state)
 
@@ -228,38 +237,40 @@ class LogTests(RepoCase):
     def test_minor_only_still_routes_to_verification(self):
         """An unjudged MINOR is indistinguishable from a false positive."""
         path = self.log("a.test.ts", "doc-slop-reviewer",
-                        [{"severity": "MINOR", "summary": "vague comment"}])
+                        [{"severity": "MINOR", "summary": "NO RULE: vague comment"}])
         self.assertTrue(path.name.endswith(".unverified"))
 
     def test_a_clean_run_removes_a_stale_unverified_payload(self):
-        stale = self.log("a.test.ts", "doc-slop-reviewer", [{"summary": "s"}])
+        stale = self.log("a.test.ts", "doc-slop-reviewer", [{"summary": "NO RULE: s"}])
+        (self.root / "a.test.ts").write_text("fixed\n")
         clean = self.log("a.test.ts", "doc-slop-reviewer", [])
         self.assertFalse(stale.exists())
         self.assertTrue(clean.exists())
 
     def test_a_finding_removes_a_stale_verified_payload(self):
         clean = self.log("a.test.ts", "doc-slop-reviewer", [])
-        dirty = self.log("a.test.ts", "doc-slop-reviewer", [{"summary": "s"}])
+        dirty = self.log("a.test.ts", "doc-slop-reviewer", [{"summary": "NO RULE: s"}])
         self.assertFalse(clean.exists())
         self.assertTrue(dirty.exists())
 
     def test_normalize_defaults(self):
-        item = L.normalize({"summary": "dup body"}, "doc-slop-reviewer")
+        item = L.normalize(sited({"summary": "dup body"}), "doc-slop-reviewer")
         self.assertEqual(item["symbol"], L.FILE_SCOPE)
+        self.assertEqual(item["lines"], [[1, 1]])
         self.assertEqual(item["severity"], "MINOR")
         self.assertEqual(item["count"], 1)
         self.assertEqual(item["status"], "unverified")
         self.assertEqual(len(item["id"]), 36)
 
     def test_normalize_keeps_symbol_and_reads_a_count_out_of_text(self):
-        item = L.normalize({"summary": "s", "symbol": "renders()",
-                            "severity": "major", "count": "3 sites"}, "x")
+        item = L.normalize(sited({"summary": "s", "symbol": "renders()",
+                                  "severity": "major", "count": "3 sites"}), "x")
         self.assertEqual((item["symbol"], item["severity"], item["count"]),
                          ("renders()", "MAJOR", 3))
 
     def test_ids_are_unique_per_finding(self):
         path = self.log("a.test.ts", "doc-slop-reviewer",
-                        [{"summary": "one"}, {"summary": "two"}])
+                        [{"summary": "NO RULE: one"}, {"summary": "NO RULE: two"}])
         payload = json.loads(path.read_text())
         self.assertEqual(len({f["id"] for f in payload["findings"]}), 2)
 
@@ -268,17 +279,312 @@ class LogTests(RepoCase):
         for summary, expected in cases:
             with self.subTest(summary):
                 self.assertEqual(
-                    L.normalize({"summary": summary, "severity": "MINOR"},
+                    L.normalize(sited({"summary": summary, "severity": "MINOR"}),
                                 L.GROUP_RULE_AGENT)["severity"], expected)
+
+    def test_basis_reads_the_citation_wherever_the_finder_put_it(self):
+        cases = [("RULE(agent): \"A magic literal.\" 8 has no name", "rule"),
+                 ("ORIGINAL: \"x\" RULE(doc-slop-reviewer): \"repeats\"", "rule"),
+                 ("GROUP g: tests [a, b] — RULE(agent): \"Twin tests.\"", "rule"),
+                 ("NO RULE: two names for one value", "none"),
+                 ("NO RULE: unlike RULE(agent): \"x\", nothing covers this", "none"),
+                 ("A number has no name. The literal 8", "uncited")]
+        for summary, expected in cases:
+            with self.subTest(summary):
+                self.assertEqual(L.normalize(sited({"summary": summary}), "x")["basis"],
+                                 expected)
+
+    def test_the_payload_carries_its_round_and_the_count_of_its_looks(self):
+        """The script counts the looks. A count that the finder writes is ignored."""
+        first = self.log("a.test.ts", "doc-slop-reviewer", [])
+        self.assertEqual(json.loads(first.read_text())["round"], 1)
+        L.log(self.root, "a.test.ts", "doc-slop-reviewer",
+              {"looks": 7, "findings": []}, ISO)
+        again = json.loads(first.read_text())
+        self.assertEqual((again["round"], again["looks"], again["open"]),
+                         (2, 1, False))
+
+    def test_a_run_past_the_round_limit_is_refused_and_writes_nothing(self):
+        """The count is on disk: a compacted session does not remember its rounds."""
+        for number in range(L.CONVERGENCE["max_rounds"]):
+            (self.root / "a.test.ts").write_text(f"round {number}\n")
+            path = self.log("a.test.ts", "doc-slop-reviewer", [{"summary": "NO RULE: s"}])
+        before = path.read_text()
+        (self.root / "a.test.ts").write_text("one more edit\n")
+        with self.assertRaisesRegex(ValueError, "round limit 3 reached"):
+            self.log("a.test.ts", "doc-slop-reviewer", [])
+        self.assertEqual(path.read_text(), before)
+        # Another finder on the same file has its own count.
+        self.log("a.test.ts", "code-smell-nitpicker", [])
+
+    def test_the_round_limit_comes_from_the_config(self):
+        config = self.root / ".quality" / "gate.json"
+        config.write_text(json.dumps({**json.loads(config.read_text()),
+                                      "convergence": {"max_rounds": 1}}))
+        self.log("a.test.ts", "doc-slop-reviewer", [])
+        with self.assertRaisesRegex(ValueError, "round limit 1 reached"):
+            self.log("a.test.ts", "doc-slop-reviewer", [])
 
     def test_bad_payloads_raise(self):
         with self.assertRaises(ValueError):
-            L.normalize({"summary": "  "}, "x")
+            L.normalize(sited({"summary": "  "}), "x")
         with self.assertRaises(ValueError):
             L.log(self.root, "a.test.ts", "x", {"findings": "nope"}, ISO)
         with self.assertRaisesRegex(ValueError, "finding 1"):
             L.log(self.root, "a.test.ts", "x",
-                  {"findings": [{"summary": "ok"}, {"summary": ""}]}, ISO)
+                  {"findings": [sited({"summary": "NO RULE: ok"}), {"summary": ""}]},
+                  ISO)
+
+    def test_a_summary_that_does_not_start_with_a_citation_is_refused(self):
+        """A citation after other text is easy to count wrong, so the finder gets an
+        error that says how to correct the summary, and nothing is written."""
+        cases = [("no_citation", "A number has no name. The literal 8"),
+                 ("the_citation_after_original",
+                  "ORIGINAL: \"x\" RULE(agent): \"A comment that repeats the code.\""),
+                 ("the_citation_after_group",
+                  "GROUP g: tests [a, b] — RULE(agent): \"Twin tests.\""),
+                 ("rows_first", "ROWS g: t — domain 2, rows = 1, missing [false]"),
+                 ("no_colon_after_the_citation", "RULE(agent) \"Twin tests.\" x")]
+        for name, summary in cases:
+            with self.subTest(name), self.assertRaisesRegex(
+                    ValueError, r"finding 0: 'summary' must start with the rule"
+                                r" citation.*RULE\(agent\): .*NO RULE: "):
+                L.log(self.root, "a.test.ts", L.GROUP_RULE_AGENT,
+                      {"findings": [sited({"summary": summary})]}, ISO)
+        self.assertEqual(L.read_payloads(self.root), [])
+
+    def test_a_summary_that_starts_with_a_citation_is_logged(self):
+        """The `GROUP` text and the `ROWS` text of `test-param-enforcer` come after
+        the citation, and the count of the merged tests is still read."""
+        cases = [("RULE(agent): \"Twin tests.\" GROUP g: tests [a, b, c] — twins",
+                  "rule", "MAJOR"),
+                 ("RULE(agent): \"Missing rows over a finite domain.\" ROWS g: t —"
+                  " domain 2, rows = 1, missing [false]", "rule", "MINOR"),
+                 ("RULE(src/CLAUDE.md §Testing): \"Use it.each.\" GROUP g: tests"
+                  " [a, b] — twins", "rule", "MINOR"),
+                 ("NO RULE: GROUP g: tests [a, b] — the names differ", "none", "MINOR")]
+        L.log(self.root, "a.test.ts", L.GROUP_RULE_AGENT,
+              {"findings": [sited({"summary": summary}) for summary, _, _ in cases]},
+              ISO)
+        path = L.payload_path(self.root, L.GROUP_RULE_AGENT, "a.test.ts", "unverified")
+        self.assertEqual([(f["summary"], f["basis"], f["severity"])
+                          for f in json.loads(path.read_text())["findings"]], cases)
+
+
+class LookTests(RepoCase):
+    """A round gives a finder a maximum of five looks at a file, each by a new
+    agent. The script merges the looks and decides who looks again."""
+    AGENT = "doc-slop-reviewer"
+    REPEATS_CODE = "RULE(agent): \"A comment that repeats the code.\" ORIGINAL: "
+    MAGIC = "RULE(agent): \"A magic literal.\" "
+
+    def setUp(self):
+        super().setUp()
+        self.rel = self.add(body="".join(f"line {n}\n" for n in range(1, 41)))
+        self.path = L.payload_path(self.root, self.AGENT, self.rel, "unverified")
+
+    def look(self, *findings, agent=AGENT) -> str:
+        return L.log(self.root, self.rel, agent, {"findings": list(findings)}, ISO)
+
+    def payload(self) -> dict:
+        return json.loads(self.path.read_text())
+
+    def finding(self, first, last) -> dict:
+        return {"summary": f"{self.REPEATS_CODE}\"{first}\"", "lines": [[first, last]]}
+
+    def new_content(self, text: str) -> None:
+        """Other content and a new count of rounds, for one case of a table."""
+        (self.root / self.rel).write_text(f"{text}\n" * 40)
+        L.reset_rounds(self.root, [self.rel])
+
+    def test_the_script_merges_the_looks_into_one_payload(self):
+        self.assertIn("look 1 of 5, 2 new finding(s)",
+                      self.look(self.finding(1, 2), self.finding(5, 6)))
+        self.assertTrue(self.payload()["open"])
+        self.assertIn("look 2 of 5, 1 new finding(s)", self.look(self.finding(9, 9)))
+        merged = self.payload()
+        self.assertEqual([(f["look"], f["lines"]) for f in merged["findings"]],
+                         [(1, [[1, 2]]), (1, [[5, 6]]), (2, [[9, 9]])])
+        self.assertEqual((merged["round"], merged["looks"], merged["open"]),
+                         (1, 2, True))
+        self.assertEqual(L.file_round(L.load_history(self.root), self.rel), 1,
+                         "a look is not a round")
+
+    def test_the_looks_stop_at_the_limit_or_at_a_look_with_nothing_new(self):
+        cases = [("nothing_found", [[]], 2),
+                 ("only_a_repeat", [[(1, 2)]], 2),
+                 ("the_limit", [[(5, 6)], [(9, 9)], [(13, 13)], [(17, 17)]],
+                  L.MAX_LOOKS)]
+        for name, later_looks, looks in cases:
+            with self.subTest(name):
+                self.new_content(name)
+                self.look(self.finding(1, 2))
+                for sites in later_looks:
+                    self.assertTrue(self.payload()["open"])
+                    self.look(*(self.finding(*site) for site in sites))
+                after = self.payload()
+                self.assertEqual((after["looks"], after["open"]), (looks, False))
+                with self.assertRaisesRegex(ValueError, "no look is owed"):
+                    self.look(self.finding(20, 21))
+                self.assertEqual(self.payload(), after)
+
+    def test_a_first_look_with_no_finding_is_a_clean_review(self):
+        self.look()
+        clean = json.loads(L.payload_path(self.root, self.AGENT, self.rel,
+                                          "verified").read_text())
+        self.assertEqual((clean["looks"], clean["open"], clean["findings"]),
+                         (1, False, []))
+
+    def test_a_repeat_is_the_same_rule_on_lines_that_an_earlier_look_gave(self):
+        """Only a finding that adds no site is dropped. A drop of a finding with a
+        new site loses that site, and the fixer never sees it."""
+        same_rule = self.finding(10, 20)["summary"]
+        cases = [("inside_the_earlier_range", [[12, 14]], same_rule, True),
+                 ("overlaps_the_earlier_range", [[18, 25]], same_rule, True),
+                 ("the_rule_is_quoted_another_way", [[12, 14]],
+                  "RULE(doc-slop-reviewer): \"a comment that repeats the code\" x", True),
+                 ("one_site_is_new", [[12, 14], [30, 31]], same_rule, False),
+                 ("other_lines", [[21, 25]], same_rule, False),
+                 ("another_rule_on_the_same_lines", [[12, 14]], self.MAGIC + "8",
+                  False),
+                 ("no_rule_on_the_same_lines", [[12, 14]], "NO RULE: two names",
+                  False)]
+        for name, lines, summary, repeat in cases:
+            with self.subTest(name):
+                self.new_content(name)
+                self.look(self.finding(10, 20))
+                out = self.look({"summary": summary, "lines": lines})
+                after = self.payload()
+                self.assertEqual(len(after["findings"]), 1 if repeat else 2)
+                self.assertEqual("1 repeat(s) of an earlier look dropped" in out,
+                                 repeat)
+                self.assertEqual([r["of"] for r in after.get("repeats", [])],
+                                 [after["findings"][0]["id"]] if repeat else [])
+
+    def test_two_findings_of_one_look_are_not_compared(self):
+        self.look(self.finding(10, 20), self.finding(10, 20))
+        self.assertEqual(len(self.payload()["findings"]), 2)
+
+    def test_lines_are_read_in_each_form_that_a_finder_writes(self):
+        cases = [([[12, 18], [40, 40]], [[12, 18], [40, 40]]),
+                 ([12, 18], [[12, 18]]), (7, [[7, 7]]), ("12-18", [[12, 18]]),
+                 (["30-31", 4, [9, 10]], [[4, 4], [9, 10], [30, 31]])]
+        for value, expected in cases:
+            with self.subTest(str(value)):
+                self.assertEqual(L.parse_lines(value), expected)
+
+    def test_a_finding_without_usable_lines_is_refused(self):
+        cases = [("absent", None, "missing 'lines'"), ("empty", [], "missing 'lines'"),
+                 ("zero", [[0, 3]], "bad 'lines'"), ("reversed", [[9, 3]], "bad 'lines'"),
+                 ("text", "the whole file", "bad 'lines'"),
+                 ("three_numbers", [[1, 2, 3]], "bad 'lines'"),
+                 ("past_the_end", [[39, 41]], "the file has 40 line"),]
+        for name, lines, message in cases:
+            with self.subTest(name), self.assertRaisesRegex(ValueError, message):
+                self.look({"summary": "NO RULE: s",
+                           **({} if lines is None else {"lines": lines})})
+        self.assertFalse(self.path.exists())
+
+    def test_known_gives_a_look_the_findings_of_the_earlier_looks(self):
+        self.assertNotIn("look", L.known(self.root, self.rel, self.AGENT))
+        self.look(self.finding(3, 4))
+        out = L.known(self.root, self.rel, self.AGENT)
+        self.assertIn(f"this is look 2 on {self.rel}", out)
+        self.assertIn("[look 1] <file> (MINOR) lines 3-4", out)
+        self.assertIn(f"claim: {self.finding(3, 4)['summary']}", out)
+        for other in ("code-smell-nitpicker", None):
+            self.assertNotIn("[look 1]", L.known(self.root, self.rel, other),
+                             "a finder reads only the looks of its own finder")
+
+    def test_known_gives_no_finding_after_the_looks_of_the_round(self):
+        """No memory of fixes: the next round starts with the upheld rejections
+        only."""
+        self.look(self.finding(3, 4))
+        self.look()
+        self.assertNotIn("[look 1]", L.known(self.root, self.rel, self.AGENT))
+        payload = self.payload()
+        L.resolve(self.root, self.path, payload,
+                  {payload["findings"][0]["id"]}, {}, set(), {}, ISO)
+        (self.root / self.rel).write_text("fixed\n")
+        self.assertNotIn("[look 1]", L.known(self.root, self.rel, self.AGENT))
+
+    def test_the_session_cannot_address_a_finding_while_a_look_is_owed(self):
+        self.look(self.finding(3, 4))
+        payload = self.payload()
+        with self.assertRaisesRegex(ValueError, "a look is owed"):
+            L.resolve(self.root, self.path, payload,
+                      {payload["findings"][0]["id"]}, {}, set(), {}, ISO)
+        self.assertIn(f"LOOK {self.rel}: (round 1 of 3) 3 finder(s) owe a look.",
+                      L.status(self.root))
+
+    def owed(self, **kwargs) -> list[str]:
+        out = L.looks(self.root, kwargs.get("every", False), kwargs.get("limit", 30))
+        return [line.replace(f"{self.root}/", "")
+                for line in out.splitlines() if "\t" in line]
+
+    def test_looks_lists_each_look_that_is_owed_and_no_other(self):
+        every = [f"{self.rel}\t{agent}\tlook 1 of 5" for agent in FINDERS["test"]["agents"]]
+        self.assertEqual(self.owed(), every)
+        self.look(self.finding(3, 4))
+        self.look(agent="code-smell-nitpicker")
+        self.assertEqual(self.owed(), [f"{self.rel}\t{self.AGENT}\tlook 2 of 5",
+                                       every[2]])
+        self.look()
+        self.look(agent="test-param-enforcer")
+        self.assertEqual(L.looks(self.root, False, 30), "no look is owed\n")
+        self.assertIn(f"FIX {self.rel}: (round 1 of 3, 1 finding(s))",
+                      L.status(self.root))
+
+    def test_looks_starts_the_next_round_after_the_fix_and_not_before(self):
+        for agent in FINDERS["test"]["agents"]:
+            self.look(self.finding(3, 4), agent=agent)
+            self.look(agent=agent)
+        (self.root / self.rel).write_text("fixed\n" * 40)
+        self.assertEqual(self.owed(), [], "two payloads wait for the session")
+        for path, payload in L.read_payloads(self.root):
+            L.resolve(self.root, path, payload,
+                      {f["id"] for f in payload["findings"]}, {}, set(), {}, ISO)
+        self.assertEqual(len(self.owed()), 3)
+        self.assertIn(f"RERUN {self.rel}: (round 1 of 3) Run the formatters.",
+                      L.status(self.root))
+
+    def test_looks_does_not_list_a_file_that_is_recorded_unless_all(self):
+        for agent in FINDERS["test"]["agents"]:
+            self.look(agent=agent)
+        L.record(self.root)
+        self.assertEqual(self.owed(), [])
+        self.assertEqual(len(self.owed(every=True)), 3)
+
+    def test_looks_prints_a_wave_and_says_how_many_wait(self):
+        self.assertEqual(len(self.owed(limit=2)), 2)
+        self.assertIn("2 of 3 owed look(s).", L.looks(self.root, False, 2))
+
+    def test_a_look_that_no_agent_logs_goes_to_the_owner_after_three_tries(self):
+        """An agent can answer and log nothing. The payload shows that, and the
+        answer of the agent does not."""
+        self.look(self.finding(3, 4))
+        for agent in ("code-smell-nitpicker", "test-param-enforcer"):
+            self.look(agent=agent)
+        wanted = [f"{self.rel}\t{self.AGENT}\tlook 2 of 5"]
+        for _ in range(L.LOOK_ATTEMPTS):
+            self.assertNotIn("ESCALATE", L.status(self.root))
+            self.assertEqual(self.owed(), wanted)
+        self.assertEqual(self.owed(), [])
+        out = L.status(self.root)
+        self.assertTrue(out.startswith("VERDICT: ESCALATE\n"))
+        self.assertIn(f"ESCALATE FILE {self.rel}: (round 1 of 3) no agent logged look"
+                      f" 2 of {self.AGENT} after 3 tries.", out)
+        L.reset_rounds(self.root, [self.rel])
+        self.assertEqual(self.owed(), wanted)
+
+    def test_a_logged_look_starts_the_count_of_tries_again(self):
+        self.look(self.finding(3, 4))
+        for _ in range(L.LOOK_ATTEMPTS - 1):
+            self.owed()
+        self.look(self.finding(9, 9))
+        self.assertNotIn(self.AGENT,
+                         L.load_history(self.root).get("asked", {}).get(self.rel, {}))
+        self.assertIn(f"{self.rel}\t{self.AGENT}\tlook 3 of 5", self.owed())
 
 
 class ResolveTests(RepoCase):
@@ -286,13 +592,14 @@ class ResolveTests(RepoCase):
         super().setUp()
         self.add()
         self.path = self.log("a.test.ts", "doc-slop-reviewer",
-                             [{"summary": "one"}, {"summary": "two"}])
+                             [{"summary": "NO RULE: one"}, {"summary": "NO RULE: two"}])
         self.payload = json.loads(self.path.read_text())
         self.ids = [f["id"] for f in self.payload["findings"]]
 
-    def resolve(self, fixed=(), rejected=None, escalated=()):
-        return L.resolve(self.path, json.loads(self.path.read_text()), set(fixed),
-                         dict(rejected or {}), set(escalated))
+    def resolve(self, fixed=(), rejected=None, escalated=(), contradicts=None):
+        return L.resolve(self.root, self.path, json.loads(self.path.read_text()),
+                         set(fixed), dict(rejected or {}), set(escalated),
+                         dict(contradicts or {}), ISO)
 
     def test_all_fixed_removes_the_payload(self):
         self.resolve(fixed=self.ids)
@@ -323,10 +630,86 @@ class ResolveTests(RepoCase):
              {"fixed": self.ids, "escalated": [self.ids[0]]},
              "only applies to a rejection"),
             ("unknown", {"fixed": [*self.ids, "nope"]}, "no such finding"),
+            ("contradicts_without_rejection",
+             {"fixed": self.ids, "contradicts": {self.ids[0]: "earlier"}},
+             "only applies to a rejection"),
+            ("contradicts_an_id_the_history_does_not_have",
+             {"fixed": [self.ids[0]], "rejected": {self.ids[1]: "r"},
+              "contradicts": {self.ids[1]: "never-logged"}},
+             "not a fixed finding in the history"),
         ]
         for name, kwargs, message in cases:
             with self.subTest(name), self.assertRaisesRegex(ValueError, message):
                 self.resolve(**kwargs)
+
+    def test_a_fixed_finding_outlives_its_payload_in_the_history(self):
+        """The payload is deleted and the session is compacted; the text a later
+        contradiction has to quote is in neither."""
+        self.resolve(fixed=self.ids)
+        self.assertFalse(self.path.exists())
+        out = L.fixed_history(self.root, "a.test.ts")
+        for fid in self.ids:
+            self.assertIn(fid, out)
+        self.assertIn("claim: NO RULE: one", out)
+        self.assertIn("(round 1)", out)
+
+    def test_a_rejected_finding_is_not_in_the_history(self):
+        self.resolve(fixed=[self.ids[0]], rejected={self.ids[1]: "r"})
+        self.assertNotIn(self.ids[1], L.fixed_history(self.root, "a.test.ts"))
+
+    def second_round(self):
+        """Round 1 fixed 'one' as its finder asked; round 2 objects to the result."""
+        self.resolve(fixed=self.ids)
+        self.path = self.log("a.test.ts", "code-smell-nitpicker",
+                             [{"summary": "NO RULE: objects to the fix",
+                               "fix": "undo it"}])
+        return json.loads(self.path.read_text())["findings"][0]["id"]
+
+    def test_a_contradiction_carries_the_earlier_finding_word_for_word(self):
+        later = self.second_round()
+        self.resolve(rejected={later: "the text is what the earlier fix asked for"},
+                     contradicts={later: self.ids[0]})
+        item = json.loads(self.path.read_text())["findings"][0]
+        self.assertTrue(item["reason"].startswith(L.CONTRADICTION + ": "))
+        self.assertEqual(item["contradicts"]["id"], self.ids[0])
+        self.assertEqual(item["contradicts"]["summary"], "NO RULE: one")
+        self.assertEqual(item["contradicts"]["agent"], "doc-slop-reviewer")
+
+    def test_the_contradiction_prefix_is_not_written_twice(self):
+        later = self.second_round()
+        self.resolve(rejected={later: f"{L.CONTRADICTION}: same text"},
+                     contradicts={later: self.ids[0]})
+        reason = json.loads(self.path.read_text())["findings"][0]["reason"]
+        self.assertEqual(reason.count(L.CONTRADICTION), 1)
+
+    def test_an_upheld_contradiction_puts_both_findings_in_the_ledger(self):
+        """The owner reads upheld rejections in the ledger diff; half a contradiction
+        there says which rule fired and not which rule it fights."""
+        later = self.second_round()
+        self.resolve(rejected={later: "r"}, contradicts={later: self.ids[0]})
+        L.rule(self.root, self.path, json.loads(self.path.read_text()),
+               {later: "both rules fire on the same text"}, {}, {}, "v", LATER)
+        record = L.load_ledger(self.root)["a.test.ts"]["findings"][later]
+        self.assertEqual(record["contradicts"]["summary"], "NO RULE: one")
+        self.assertNotIn(self.ids[0], L.known(self.root, "a.test.ts", None),
+                         "a finder reads the ruling, never the earlier finding")
+
+    def test_a_fixed_no_rule_finding_becomes_a_proposal(self):
+        """A session that fixes a finding with no rule agreed that the defect is
+        real: the strongest case for a rule, and the payload that held it is gone."""
+        path = self.log("a.test.ts", "code-smell-nitpicker",
+                        [{"summary": "NO RULE: two names for one value",
+                          "symbol": "seed()", "fix": "drop the alias"},
+                         {"summary": "RULE(agent): \"A magic literal.\" 8"}])
+        ids = [f["id"] for f in json.loads(path.read_text())["findings"]]
+        L.resolve(self.root, path, json.loads(path.read_text()), set(ids), {},
+                  set(), {}, ISO)
+        kept = L.load_ledger(self.root)["a.test.ts"]["proposals"]
+        self.assertEqual(list(kept), [ids[0]])
+        self.assertEqual(kept[ids[0]]["outcome"], "fixed")
+        self.assertEqual(kept[ids[0]]["fix"], "drop the alias")
+        self.assertNotIn("findings", L.load_ledger(self.root)["a.test.ts"],
+                         "a session never writes an upheld rejection")
 
 
 class RuleTests(RepoCase):
@@ -334,10 +717,10 @@ class RuleTests(RepoCase):
         super().setUp()
         self.add()
         self.path = self.log("a.test.ts", "doc-slop-reviewer",
-                             [{"summary": "one"}, {"summary": "two"}])
+                             [{"summary": "NO RULE: one"}, {"summary": "NO RULE: two"}])
         self.ids = [f["id"] for f in json.loads(self.path.read_text())["findings"]]
-        L.resolve(self.path, json.loads(self.path.read_text()), {self.ids[0]},
-                  {self.ids[1]: "intentional"}, set())
+        L.resolve(self.root, self.path, json.loads(self.path.read_text()),
+                  {self.ids[0]}, {self.ids[1]: "intentional"}, set(), {}, ISO)
 
     def rule(self, upheld=None, denied=None, rules=None):
         return L.rule(self.root, self.path, json.loads(self.path.read_text()),
@@ -373,7 +756,22 @@ class RuleTests(RepoCase):
         self.assertEqual([p["status"] for p in item["prior"]],
                          ["rejected", "denied"])
         self.assertEqual(item["prior"][0]["reason"], "intentional")
-        self.assertEqual(L.load_ledger(self.root), {})
+        self.assertNotIn("findings", L.load_ledger(self.root)["a.test.ts"])
+
+    def test_a_payload_of_upheld_rejections_only_is_a_clean_review(self):
+        """The session changed nothing for it, so one more finder round reads the
+        same content. In the last round there is no such round."""
+        path = self.log("a.test.ts", "code-smell-nitpicker", [{"summary": "NO RULE: s"}])
+        fid = json.loads(path.read_text())["findings"][0]["id"]
+        L.resolve(self.root, path, json.loads(path.read_text()), set(), {fid: "r"},
+                  set(), {}, ISO)
+        out = L.rule(self.root, path, json.loads(path.read_text()), {fid: "agreed"},
+                     {}, {}, "v", LATER)
+        self.assertIn("the payload is clean", out)
+        self.assertFalse(path.exists())
+        clean = L.payload_path(self.root, "code-smell-nitpicker", "a.test.ts",
+                               "verified")
+        self.assertEqual(json.loads(clean.read_text())["findings"], [])
 
     def test_rejections_are_answered_in_full_and_fixed_ones_are_not_ruled_on(self):
         cases = [("partial", {}, "every rejection needs a ruling"),
@@ -404,10 +802,106 @@ class RuleTests(RepoCase):
         self.assertNotIn(
             "rule", L.load_ledger(self.root)["a.test.ts"]["findings"][self.ids[1]])
 
-    def test_a_rule_cannot_ride_on_a_denial(self):
-        """A denied finding leaves no ledger record, so the proposal would vanish."""
-        with self.assertRaisesRegex(ValueError, "upheld rejection"):
-            self.rule(denied={self.ids[1]: "r"}, rules={self.ids[1]: "some rule"})
+    def test_a_rule_on_a_denial_is_kept_as_a_proposal(self):
+        """A denied finding leaves no record in `findings`, and the verifier's result
+        line does not survive a compacted session, so the rule goes to `proposals`."""
+        out = self.rule(denied={self.ids[1]: "r"}, rules={self.ids[1]: "some rule"})
+        self.assertIn("1 rule(s) proposed", out)
+        entry = L.load_ledger(self.root)["a.test.ts"]
+        self.assertNotIn("findings", entry)
+        kept = entry["proposals"][self.ids[1]]
+        self.assertEqual((kept["rule"], kept["outcome"], kept["summary"]),
+                         ("some rule", "denied", "NO RULE: two"))
+        self.assertIn("some rule", L.proposals(self.root))
+
+    def test_a_rule_needs_a_ruling_in_the_same_call(self):
+        with self.assertRaisesRegex(ValueError, "rides on a ruling"):
+            self.rule(upheld={self.ids[1]: "r"}, rules={self.ids[0]: "some rule"})
+
+    def test_fixing_a_denied_no_rule_finding_keeps_the_proposed_rule(self):
+        path = self.log("a.test.ts", "code-smell-nitpicker",
+                        [{"summary": "NO RULE: two names for one value"}])
+        fid = json.loads(path.read_text())["findings"][0]["id"]
+        L.resolve(self.root, path, json.loads(path.read_text()), set(), {fid: "r"},
+                  set(), {}, ISO)
+        L.rule(self.root, path, json.loads(path.read_text()), {}, {fid: "it is real"},
+               {fid: "one value has one name"}, "v", LATER)
+        L.resolve(self.root, path, json.loads(path.read_text()), {fid}, {}, set(), {},
+                  LATER)
+        kept = L.load_ledger(self.root)["a.test.ts"]["proposals"][fid]
+        self.assertEqual((kept["rule"], kept["outcome"]),
+                         ("one value has one name", "fixed"))
+        self.assertEqual(kept["trail"], ["rejected", "denied", "fixed"])
+        self.assertIn("addressed: rejected > denied > fixed", L.proposals(self.root))
+
+    def test_each_outcome_of_a_no_rule_finding_is_in_the_ledger(self):
+        """The owner reads each finding with no rule in the ledger diff, whatever the
+        session and the verifier did with it. A finder never reads these records."""
+        cases = [("fixed", "fixed", None, ["fixed"]),
+                 ("upheld", "rejected", "upheld", ["rejected", "upheld"]),
+                 ("denied", "rejected", "denied", ["rejected", "denied"]),
+                 ("awaiting_a_verifier", "rejected", None, ["rejected"])]
+        for name, mark, ruling, trail in cases:
+            with self.subTest(name):
+                rel = self.add(f"{name}.test.ts")
+                summary = f"NO RULE: {name}"
+                path = self.log(rel, "code-smell-nitpicker", [{"summary": summary}])
+                fid = json.loads(path.read_text())["findings"][0]["id"]
+                L.resolve(self.root, path, json.loads(path.read_text()),
+                          {fid} if mark == "fixed" else set(),
+                          {} if mark == "fixed" else {fid: "r"}, set(), {}, ISO)
+                if ruling:
+                    L.rule(self.root, path, json.loads(path.read_text()),
+                           {fid: "v"} if ruling == "upheld" else {},
+                           {fid: "v"} if ruling == "denied" else {}, {}, "v", LATER)
+                kept = L.load_ledger(self.root)[rel]["proposals"][fid]
+                self.assertEqual((kept["summary"], kept["trail"]), (summary, trail))
+                # `known` reads `findings` only: the upheld rejection and nothing else.
+                self.assertEqual(fid in L.known(self.root, rel, None),
+                                 ruling == "upheld")
+
+    def test_a_no_rule_finding_is_kept_and_a_cited_one_is_not(self):
+        kept = L.load_ledger(self.root)["a.test.ts"]["proposals"]
+        self.assertEqual({row["basis"] for row in kept.values()}, {"none"})
+        path = self.log("a.test.ts", "code-smell-nitpicker",
+                        [{"summary": "RULE(agent): \"A magic literal.\" 8"}])
+        fid = json.loads(path.read_text())["findings"][0]["id"]
+        L.resolve(self.root, path, json.loads(path.read_text()), {fid}, {}, set(), {},
+                  ISO)
+        entry = L.load_ledger(self.root)["a.test.ts"]
+        self.assertNotIn(fid, entry["proposals"])
+        self.assertEqual(entry["resolved"], 3)
+
+    def test_a_denied_finding_is_counted_one_time(self):
+        self.rule(denied={self.ids[1]: "it is real"})
+        L.resolve(self.root, self.path, json.loads(self.path.read_text()),
+                  set(self.ids), {}, set(), {}, LATER)
+        self.assertEqual(L.load_ledger(self.root)["a.test.ts"]["resolved"], 2)
+
+    def test_proposals_lists_every_source_and_close_removes_only_proposals(self):
+        self.rule(upheld={self.ids[1]: "r"}, rules={self.ids[1]: "rule on an uphold"})
+        self.write_ledger({**L.load_ledger(self.root), "b.test.ts": {
+            "proposals": {"id-7": {"agent": "a", "summary": "NO RULE: x",
+                                   "outcome": "fixed"}},
+            "findings": {"id-8": {"agent": "a", "summary": "RULE(agent): \"r\" x",
+                                  "rule": "an old ruling with a rule"}}}})
+        out = L.proposals(self.root)
+        self.assertIn("FINDINGS WITH NO RULE: 3.", out)
+        self.assertIn("RULE CHANGES THAT A VERIFIER SUGGESTED: 1", out)
+        self.assertIn("rule on an uphold", out)
+        self.assertIn("[id-7] b.test.ts", out)
+        self.assertIn("an old ruling with a rule", out)
+        self.assertIn("closed 2 proposal(s)",
+                      L.close_proposals(self.root, ["id-7", self.ids[1]], False))
+        ledger = L.load_ledger(self.root)
+        self.assertNotIn("proposals", ledger["b.test.ts"])
+        self.assertIn(self.ids[1], ledger["a.test.ts"]["findings"])
+
+    def test_close_all_starts_the_count_again(self):
+        L.close_proposals(self.root, [], True)
+        entry = L.load_ledger(self.root)["a.test.ts"]
+        self.assertNotIn("proposals", entry)
+        self.assertNotIn("resolved", entry)
 
 
 class RecordTests(RepoCase):
@@ -442,7 +936,7 @@ class RecordTests(RepoCase):
     def test_an_open_payload_on_the_file_is_refused(self):
         self.add()
         self.clean_run(agents=self.ALL[:2])
-        self.log("a.test.ts", "test-param-enforcer", [{"summary": "s"}])
+        self.log("a.test.ts", "test-param-enforcer", [{"summary": "NO RULE: s"}])
         self.assertIn("awaiting action", L.record(self.root))
         self.assertEqual(L.load_ledger(self.root), {})
 
@@ -488,7 +982,10 @@ class QueryTests(RepoCase):
         self.assertIn("it names the invariant", out)
         self.assertIn("the invariant is not obvious", out)
         self.assertNotIn("STALE", out.split("[id-2]")[0])
-        self.assertIn("STALE", out.split("[id-2]")[1])
+        self.assertIn("STALE (the file changed after this ruling)", out.split("[id-2]")[1])
+        self.assertIn("If the upheld reason is still true for the current code, do not"
+                      " report the finding.", out)
+        self.assertNotIn("judge", out)
 
     def test_known_filters_by_agent_and_says_so_when_there_is_nothing(self):
         self.add()
@@ -500,12 +997,12 @@ class QueryTests(RepoCase):
 
     def test_show_finds_an_open_finding_then_falls_back_to_the_ledger(self):
         self.add()
-        path = self.log("a.test.ts", "doc-slop-reviewer", [{"summary": "open one"}])
+        path = self.log("a.test.ts", "doc-slop-reviewer", [{"summary": "NO RULE: open one"}])
         fid = json.loads(path.read_text())["findings"][0]["id"]
         self.write_ledger({"a.test.ts": {"findings": {"id-9": {"summary": "ruled"}}}})
         source, item = L.show(self.root, fid)
         self.assertIn("a.test.ts", source)
-        self.assertEqual(item["summary"], "open one")
+        self.assertEqual(item["summary"], "NO RULE: open one")
         source, item = L.show(self.root, "id-9")
         self.assertEqual(source, "ledger (a.test.ts)")
         self.assertEqual(item, {"id": "id-9", "summary": "ruled"})
@@ -527,7 +1024,7 @@ class QueryTests(RepoCase):
         self.write_ledger({"a.test.ts": {"blob": L.write_blob(self.root, "a.test.ts"),
                                          "findings": {}}})
         self.assertEqual(L.plan(self.root, False), "")
-        self.log("a.test.ts", "doc-slop-reviewer", [{"summary": "s"}])
+        self.log("a.test.ts", "doc-slop-reviewer", [{"summary": "NO RULE: s"}])
         self.assertIn("a.test.ts", L.plan(self.root, False))
 
     def test_plan_drops_a_file_once_its_content_matches_again(self):
@@ -536,16 +1033,346 @@ class QueryTests(RepoCase):
         self.assertIn("a.test.ts", L.plan(self.root, False))
 
 
+class ConvergenceTests(RepoCase):
+    """`status` gives the verdict. The session does the action on each line and does
+    not read the ledger, the rounds, or the limits."""
+    CITED = {"summary": "RULE(agent): \"A magic literal.\" 8"}
+    NO_RULE = {"summary": "NO RULE: two names for one value"}
+    MAJOR = {**CITED, "severity": "MAJOR"}
+    ALL = ("code-smell-nitpicker", "doc-slop-reviewer", "test-param-enforcer")
+
+    def wave(self, findings, rel="a.test.ts"):
+        """One round: the first finder of the set logs `findings`, the others none.
+        Each round reads other content, as it does after a fix."""
+        self.waves = getattr(self, "waves", 0) + 1
+        (self.root / rel).write_text(f"content of wave {self.waves}\n")
+        paths = [self.log(rel, agent, findings if agent == self.ALL[0] else [])
+                 for agent in self.ALL]
+        return paths[0]
+
+    def resolve(self, path, fixed=False):
+        payload = json.loads(path.read_text())
+        ids = [f["id"] for f in payload["findings"]]
+        L.resolve(self.root, path, payload, set(ids) if fixed else set(),
+                  {} if fixed else {i: "r" for i in ids}, set(), {}, ISO)
+        return ids
+
+    def rule(self, path, upheld: bool):
+        payload = json.loads(path.read_text())
+        ids = {f["id"]: "v" for f in payload["findings"]}
+        L.rule(self.root, path, payload, ids if upheld else {},
+               {} if upheld else ids, {}, "v", LATER)
+
+    def test_nothing_in_review_is_done(self):
+        self.add()
+        self.assertEqual(L.status(self.root),
+                         "VERDICT: DONE\nNo file is in review and no stop rule"
+                         " applies. Nothing to do.\n")
+
+    def test_each_state_of_a_file_gives_one_action(self):
+        self.add()
+        path = self.wave([self.CITED])
+        out = L.status(self.root)
+        self.assertTrue(out.startswith("VERDICT: CONTINUE\n"))
+        self.assertIn("FIX a.test.ts: (round 1 of 3, 1 finding(s))", out)
+
+        self.resolve(path)
+        self.assertIn("VERIFY a.test.ts: (round 1 of 3) 1 rejection(s)",
+                      L.status(self.root))
+
+        self.rule(path, upheld=True)
+        out = L.status(self.root)
+        self.assertIn("RECORD a.test.ts:", out)
+        self.assertIn("recorded a.test.ts (3 finder(s), 1 of 3 round(s))",
+                      L.record(self.root))
+        self.assertTrue(L.status(self.root).startswith("VERDICT: DONE\n"))
+
+    def test_a_fixed_file_needs_a_new_run(self):
+        self.add()
+        self.resolve(self.wave([self.CITED]), fixed=True)
+        (self.root / "a.test.ts").write_text("fixed\n")
+        out = L.status(self.root)
+        self.assertTrue(out.startswith("VERDICT: CONTINUE\n"))
+        self.assertIn("RERUN a.test.ts: (round 1 of 3)", out)
+
+    def last_round(self, finding=None):
+        self.add()
+        for _ in range(3):
+            path = self.wave([finding or self.CITED])
+        return path
+
+    def defer(self, path):
+        payload = json.loads(path.read_text())
+        ids = [f["id"] for f in payload["findings"]]
+        L.resolve(self.root, path, payload, set(), {}, set(), {}, ISO, set(ids))
+        return ids
+
+    def deferred(self, rel="a.test.ts") -> dict:
+        return L.load_ledger(self.root).get(rel, {}).get("deferred", {})
+
+    def test_the_last_round_permits_no_edit(self):
+        self.last_round()
+        out = L.status(self.root)
+        self.assertTrue(out.startswith("VERDICT: CONTINUE\n"))
+        self.assertIn("LAST ROUND a.test.ts: (round 3 of 3, 1 finding(s)) Do not edit",
+                      out)
+        self.assertIn("`ledger.py escalate a.test.ts`", out)
+
+    def test_upheld_rejections_in_the_last_round_record_with_no_new_round(self):
+        path = self.last_round()
+        self.resolve(path)
+        self.rule(path, upheld=True)
+        self.assertIn("RECORD a.test.ts:", L.status(self.root))
+        self.assertIn("recorded 1 file(s)", L.record(self.root))
+
+    def test_the_stop_conditions_of_the_last_round_escalate_the_file(self):
+        def denied(path):
+            self.resolve(path)
+            self.rule(path, upheld=False)
+
+        def agreed(path):
+            L.escalate(self.root, "a.test.ts", ISO)
+
+        def edited(path):
+            (self.root / "a.test.ts").write_text("edited\n")
+
+        def fixed(path):
+            self.resolve(path, fixed=True)
+            (self.root / "a.test.ts").write_text("edited\n")
+
+        cases = [("a_verifier_denied", denied, "a verifier denied a rejection"),
+                 ("the_session_agrees", agreed, "the session agrees with a finding"),
+                 ("edited_with_open_findings", edited, "the file changed after"),
+                 ("edited_and_resolved", fixed, "the file has no clean review")]
+        for name, act, reason in cases:
+            with self.subTest(name):
+                act(self.last_round(self.MAJOR))
+                out = L.status(self.root)
+                self.assertTrue(out.startswith("VERDICT: ESCALATE\n"))
+                self.assertIn(f"ESCALATE FILE a.test.ts: (round 3 of 3) {reason}", out)
+                self.assertIn("Continue with the other files.", out)
+                for path, _ in L.read_payloads(self.root):
+                    path.unlink()
+                L.reset_rounds(self.root, ["a.test.ts"])
+
+    def test_defer_is_refused_for_a_major_finding_and_before_the_last_round(self):
+        self.add()
+        early = self.wave([self.CITED])
+        with self.assertRaisesRegex(ValueError, "has a\n? ?round left"):
+            self.defer(early)
+        self.wave([self.CITED])
+        major = self.wave([self.MAJOR])
+        with self.assertRaisesRegex(ValueError, "a MAJOR finding cannot be deferred"):
+            self.defer(major)
+        self.assertEqual(self.deferred(), {})
+        self.assertTrue(major.exists())
+
+    def test_a_deferred_finding_is_open_again_when_the_file_changes(self):
+        """The full cycle: defer, record, change the file, the finding is open again."""
+        rel, finder = "a.test.ts", self.ALL[0]
+        path = self.last_round()
+        (fid,) = self.defer(path)
+        row = self.deferred()[fid]
+        self.assertEqual((row["agent"], row["symbol"], row["severity"], row["summary"]),
+                         (finder, L.FILE_SCOPE, "MINOR", self.CITED["summary"]))
+        for out in (L.status(self.root), L.proposals(self.root),
+                    L.known(self.root, rel, finder), L.known(self.root, rel, None)):
+            self.assertIn(f"[{fid}] {rel} — {finder}", out)
+        self.assertNotIn(fid, L.known(self.root, rel, self.ALL[1]))
+        self.assertEqual(L.show(self.root, fid)[0], f"ledger ({rel})")
+
+        # The file is recorded, and the deferred finding blocks nothing.
+        self.assertIn("RECORD a.test.ts:", L.status(self.root))
+        self.assertIn("recorded 1 file(s)", L.record(self.root))
+        out = L.status(self.root)
+        self.assertTrue(out.startswith("VERDICT: DONE\n"))
+        self.assertIn("DEFERRED FINDINGS: 1.", out)
+        subprocess.run(["git", "add", "--", rel, ".quality/ledger.json"],
+                       cwd=self.root, check=True)
+        self.assertEqual(L.gate(self.root), (0, ""))
+
+        # A later change: no code drops the finding, and the file owes a review.
+        (self.root / rel).write_text("a later change\n")
+        L.drop_stale(self.root, None)
+        L.drop_stale(self.root.resolve(), [str((self.root / rel).resolve())])
+        L.close_proposals(self.root, [], True)
+        self.assertIn(fid, self.deferred())
+        out = L.status(self.root)
+        self.assertTrue(out.startswith("VERDICT: CONTINUE\n"))
+        self.assertIn("RERUN a.test.ts:", out)
+
+        # The first look of that review opens it again, with the same id.
+        self.wave([])
+        path = L.payload_path(self.root, finder, rel, "unverified")
+        (item,) = json.loads(path.read_text())["findings"]
+        self.assertEqual((item["id"], item["status"], item["summary"]),
+                         (fid, "unverified", self.CITED["summary"]))
+        self.assertIn("FIX a.test.ts: (round 1 of 3, 1 finding(s))", L.status(self.root))
+        self.assertIn("refused a.test.ts: 1 payload(s) awaiting action",
+                      L.record(self.root))
+        self.assertIn(fid, L.known(self.root, rel, finder))
+
+        self.resolve(path, fixed=True)
+        self.assertEqual(self.deferred(), {})
+        self.assertNotIn("DEFERRED FINDINGS", L.status(self.root))
+
+    def test_an_upheld_rejection_settles_a_finding_that_is_open_again(self):
+        rel = "a.test.ts"
+        (fid,) = self.defer(self.last_round())
+        L.record(self.root)
+        self.wave([])
+        path = L.payload_path(self.root, self.ALL[0], rel, "unverified")
+        self.resolve(path)
+        self.assertIn(fid, self.deferred())
+        self.rule(path, upheld=True)
+        self.assertEqual(self.deferred(), {})
+        self.assertIn(fid, L.load_ledger(self.root)[rel]["findings"])
+        self.assertIn("recorded 1 file(s)", L.record(self.root))
+
+    def test_a_finding_can_be_deferred_again_when_the_next_review_has_no_round(self):
+        rel = "a.test.ts"
+        (fid,) = self.defer(self.last_round())
+        L.record(self.root)
+        for _ in range(3):
+            self.wave([])
+        path = L.payload_path(self.root, self.ALL[0], rel, "unverified")
+        self.assertIn("LAST ROUND a.test.ts: (round 3 of 3, 1 finding(s))",
+                      L.status(self.root))
+        self.assertEqual(self.defer(path), [fid])
+        self.assertEqual(self.deferred()[fid]["blob"],
+                         L.worktree_blobs(self.root, [rel])[rel])
+        self.assertIn("recorded 1 file(s)", L.record(self.root))
+
+    def test_a_deferred_finding_counts_one_time_in_the_share(self):
+        rel = self.add()
+        for _ in range(2):
+            self.wave([])
+        path = self.wave([self.CITED] * 9 + [self.NO_RULE])
+        self.defer(path)
+        L.record(self.root)
+        self.wave([])
+        self.assertIn("ESCALATE RULES: 1 of 10", L.status(self.root))
+        self.resolve(L.payload_path(self.root, self.ALL[0], rel, "unverified"),
+                     fixed=True)
+        self.assertIn("ESCALATE RULES: 1 of 10", L.status(self.root))
+
+    def test_record_refuses_a_file_with_a_deferred_finding_that_no_payload_has(self):
+        """The finder of the finding is not in the finder set now, so no look opens
+        the finding again."""
+        rel = self.add()
+        self.write_ledger({rel: {"deferred": {"d1": {
+            "agent": "a-finder-that-is-gone", "symbol": "f", "severity": "MINOR",
+            "summary": self.CITED["summary"], "fix": "", "blob": "0" * 40}}}})
+        self.wave([])
+        self.assertIn("refused a.test.ts: 1 deferred finding(s) not settled at this"
+                      " content — d1", L.record(self.root))
+
+    def test_a_denied_finding_that_is_not_major_can_be_deferred_in_the_last_round(self):
+        path = self.last_round()
+        self.resolve(path)
+        self.rule(path, upheld=False)
+        self.assertIn("LAST ROUND a.test.ts:", L.status(self.root))
+        self.defer(path)
+        self.assertIn("RECORD a.test.ts:", L.status(self.root))
+
+    def test_a_deferred_finding_and_an_upheld_rejection_give_a_clean_payload(self):
+        self.add()
+        for _ in range(2):
+            self.wave([])
+        path = self.wave([self.CITED, self.NO_RULE])
+        first, second = [f["id"] for f in json.loads(path.read_text())["findings"]]
+        L.resolve(self.root, path, json.loads(path.read_text()), set(), {second: "r"},
+                  set(), {}, ISO, {first})
+        self.assertIn("VERIFY a.test.ts:", L.status(self.root))
+        L.rule(self.root, path, json.loads(path.read_text()), {second: "v"}, {}, {},
+               "v", LATER)
+        self.assertEqual(set(self.deferred()), {first})
+        self.assertIn("recorded 1 file(s)", L.record(self.root))
+
+    def test_defer_is_a_flag_of_the_resolve_command(self):
+        path = self.last_round()
+        (fid,) = [f["id"] for f in json.loads(path.read_text())["findings"]]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(L.main(["resolve", str(path), "--defer", fid]), 0)
+        self.assertIn("1 deferred to the next review of the file", out.getvalue())
+        self.assertIn(fid, self.deferred())
+
+    def test_escalate_is_refused_before_the_last_round(self):
+        self.add()
+        self.wave([self.CITED])
+        with self.assertRaisesRegex(ValueError, "not in the last round"):
+            L.escalate(self.root, "a.test.ts", ISO)
+
+    def test_the_owner_can_reopen_an_escalated_file(self):
+        self.last_round()
+        L.escalate(self.root, "a.test.ts", ISO)
+        L.reset_rounds(self.root, ["a.test.ts"])
+        self.wave([])
+        self.assertIn("RECORD a.test.ts:", L.status(self.root))
+
+    def test_the_no_rule_share_escalates_at_the_limit_and_not_below_it(self):
+        """10 findings is the floor and 10% is the limit: 1 of 10 escalates, 1 of 11
+        does not, and 2 of 9 is too few findings to read a share from."""
+        cases = [("at_the_limit", 9, 1, True), ("below_the_limit", 10, 1, False),
+                 ("too_few_findings", 7, 2, False)]
+        for name, cited, bare, expected in cases:
+            with self.subTest(name):
+                rel = self.add(f"{name}.test.ts")
+                path = self.log(rel, "doc-slop-reviewer",
+                                [self.CITED] * cited + [self.NO_RULE] * bare)
+                out = L.status(self.root)
+                self.assertEqual(
+                    f"ESCALATE RULES: {bare} of {cited + bare} finding(s)" in out,
+                    expected)
+                self.assertEqual(out.startswith("VERDICT: ESCALATE\n"), expected)
+                path.unlink()
+
+    def test_a_finding_with_no_citation_at_all_counts_as_no_rule(self):
+        """`log` refuses such a finding now. A payload from before that can have
+        one, and the share must count it."""
+        self.add()
+        path = self.log("a.test.ts", "doc-slop-reviewer", [self.CITED] * 10)
+        payload = json.loads(path.read_text())
+        payload["findings"][-1].update(summary="a comment I do not like",
+                                       basis="uncited")
+        path.write_text(json.dumps(payload))
+        self.assertIn("ESCALATE RULES: 1 of 10", L.status(self.root))
+
+    def test_the_no_rule_share_comes_from_the_ledger_after_the_payloads_go(self):
+        """The session fixed each finding and the payload is deleted. The share is
+        the same, and it stays until the owner closes the findings with no rule."""
+        self.add()
+        path = self.log("a.test.ts", "doc-slop-reviewer",
+                        [self.CITED] * 9 + [self.NO_RULE])
+        before = L.status(self.root)
+        self.resolve(path, fixed=True)
+        self.assertFalse(path.exists())
+        after = L.status(self.root)
+        for out in (before, after):
+            self.assertIn("ESCALATE RULES: 1 of 10 finding(s) (10%) cite no rule.", out)
+        self.assertIn("Do not start a new batch", after)
+        L.close_proposals(self.root, [], True)
+        self.assertNotIn("ESCALATE RULES", L.status(self.root))
+
+    def test_a_denied_finding_is_not_counted_twice_in_the_share(self):
+        self.add()
+        path = self.log("a.test.ts", "doc-slop-reviewer",
+                        [self.CITED] * 9 + [self.NO_RULE])
+        self.resolve(path)
+        self.rule(path, upheld=False)
+        self.assertIn("ESCALATE RULES: 1 of 10", L.status(self.root))
+
+
 class BatchTests(RepoCase):
     def test_an_escalated_file_goes_to_the_senior_tier(self):
         self.add("a.test.ts")
         self.add("b.test.ts")
         for rel, escalate in (("a.test.ts", False), ("b.test.ts", True)):
-            path = self.log(rel, "doc-slop-reviewer", [{"summary": "s"}])
+            path = self.log(rel, "doc-slop-reviewer", [{"summary": "NO RULE: s"}])
             payload = json.loads(path.read_text())
             fid = payload["findings"][0]["id"]
-            L.resolve(path, payload, set(), {fid: "r"},
-                      {fid} if escalate else set())
+            L.resolve(self.root, path, payload, set(), {fid: "r"},
+                      {fid} if escalate else set(), {}, ISO)
         lines = L.batches(self.root).splitlines()
         self.assertEqual(len(lines), 2)
         self.assertTrue(lines[0].startswith("middle\t"))
@@ -558,11 +1385,11 @@ class BatchTests(RepoCase):
         self.add()
         for agent, escalate in (("doc-slop-reviewer", False),
                                 ("code-smell-nitpicker", True)):
-            path = self.log("a.test.ts", agent, [{"summary": "s"}])
+            path = self.log("a.test.ts", agent, [{"summary": "NO RULE: s"}])
             payload = json.loads(path.read_text())
             fid = payload["findings"][0]["id"]
-            L.resolve(path, payload, set(), {fid: "r"},
-                      {fid} if escalate else set())
+            L.resolve(self.root, path, payload, set(), {fid: "r"},
+                      {fid} if escalate else set(), {}, ISO)
         lines = L.batches(self.root).splitlines()
         self.assertEqual(len(lines), 1)
         self.assertTrue(lines[0].startswith("senior\t"))
@@ -571,10 +1398,10 @@ class BatchTests(RepoCase):
     def test_batches_are_chunked_by_file(self):
         for i in range(L.BATCH_FILES + 1):
             rel = self.add(f"f{i}.test.ts")
-            path = self.log(rel, "doc-slop-reviewer", [{"summary": "s"}])
+            path = self.log(rel, "doc-slop-reviewer", [{"summary": "NO RULE: s"}])
             payload = json.loads(path.read_text())
-            L.resolve(path, payload, set(),
-                      {payload["findings"][0]["id"]: "r"}, set())
+            L.resolve(self.root, path, payload, set(),
+                      {payload["findings"][0]["id"]: "r"}, set(), {}, ISO)
         lines = L.batches(self.root).splitlines()
         self.assertEqual(len(lines), 2)
         self.assertEqual(len(lines[0].split("\t")[1].split()), L.BATCH_FILES)
@@ -625,7 +1452,7 @@ class GateTests(RepoCase):
 
     def test_an_open_payload_blocks(self):
         self.seed()
-        self.log("a.test.ts", "doc-slop-reviewer", [{"summary": "s"}])
+        self.log("a.test.ts", "doc-slop-reviewer", [{"summary": "NO RULE: s"}])
         code, out = L.gate(self.root)
         self.assertEqual(code, 1)
         self.assertIn("[open-round]", out)
@@ -678,13 +1505,21 @@ class CliTests(RepoCase):
         self.add()
         source = self.root / "findings.json"
         source.write_text(json.dumps({"findings": [
-            {"summary": "clock read in a fixture", "symbol": "setup()",
-             "severity": "MAJOR"}]}))
+            {"summary": "NO RULE: clock read in a fixture", "symbol": "setup()",
+             "severity": "MAJOR", "lines": [[1, 1]]}]}))
         code, out = self.run_cli("log", "a.test.ts", "--agent", "doc-slop-reviewer",
                                  "--findings", str(source))
         self.assertEqual(code, 0)
         self.assertIn("1 MAJOR", out)
         self.assertFalse(source.exists(), "the input is consumed, not left to re-log")
+
+        code, out = self.run_cli("looks")
+        self.assertEqual(code, 0)
+        self.assertIn("a.test.ts\tdoc-slop-reviewer\tlook 2 of 5\n", out)
+        source.write_text(json.dumps({"findings": []}))
+        self.assertIn("look 2 of 5, 0 new finding(s)",
+                      self.run_cli("log", "a.test.ts", "--agent", "doc-slop-reviewer",
+                                   "--findings", str(source))[1])
 
         path = L.payload_path(self.root, "doc-slop-reviewer", "a.test.ts",
                               "unverified")
@@ -698,7 +1533,7 @@ class CliTests(RepoCase):
             self.run_cli("rule", str(path), "--verifier", "middle-swarm-verifier",
                          "--uphold", f"{fid}=agreed, the fixture owns it")[0], 0)
         self.assertIn(fid, L.load_ledger(self.root)["a.test.ts"]["findings"])
-        self.assertIn("do not raise these again",
+        self.assertIn("do not report these again",
                       self.run_cli("known", "--file", "a.test.ts")[1])
 
         for agent in ("code-smell-nitpicker", "test-param-enforcer",
@@ -751,9 +1586,9 @@ class CliTests(RepoCase):
 
     def test_a_verifier_can_propose_a_rule_while_upholding(self):
         self.add()
-        path = self.log("a.test.ts", "doc-slop-reviewer", [{"summary": "s"}])
+        path = self.log("a.test.ts", "doc-slop-reviewer", [{"summary": "NO RULE: s"}])
         fid = json.loads(path.read_text())["findings"][0]["id"]
-        L.resolve(path, json.loads(path.read_text()), set(), {fid: "r"}, set())
+        L.resolve(self.root, path, json.loads(path.read_text()), set(), {fid: "r"}, set(), {}, ISO)
         code, _ = self.run_cli("rule", str(path), "--verifier", "v",
                                "--uphold", f"{fid}=agreed",
                                "--rule", f"{fid}=never read the clock in a fixture")

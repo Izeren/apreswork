@@ -1,9 +1,7 @@
 // Copyright 2026 Aleksandr Iushmanov (@izeren)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Backup Tauri commands: status card feed, the enable toggle, manual
-//! "Back up now", and file export/import. Thin wrappers per the layering
-//! invariant — parse, call service, return.
+//! Thin wrappers per the layering invariant: parse, call service, return.
 
 // Tauri command signatures require by-value `State` and `String` params;
 // the `#[tauri::command]` macro handles extraction from IPC.
@@ -52,12 +50,9 @@ pub fn set_backup_enabled(
     read_backup_status(&state)
 }
 
-/// Run the manual-backup snapshot/upload, then re-read fresh status.
-///
 /// Shared by the `backup_now` Tauri command and the REST
-/// `POST /api/backup/now` handler — each awaits this via its own
-/// `spawn_blocking`-flavored helper (see the "Provider / async lore" note in
-/// `src-tauri/CLAUDE.md` for why those stay separate).
+/// `POST /api/backup/now` handler. Each keeps its own `spawn_blocking` wrapper
+/// (see the "Provider / async lore" note in `src-tauri/CLAUDE.md`).
 ///
 /// # Errors
 ///
@@ -71,10 +66,7 @@ pub fn run_backup_now(handles: BackupWriteHandles) -> Result<BackupStatus, AppEr
 }
 
 /// Manual "Back up now": bypasses the dirty/interval gates but keeps the
-/// stale-writer guard (Decision 5); returns fresh status for the card. See
-/// [`run_backup_now`] for the snapshot/upload behavior.
-///
-/// Uses `spawn_blocking` because the upload is blocking HTTP.
+/// stale-writer guard (Decision 5). Uses `spawn_blocking` because the upload is blocking HTTP.
 ///
 /// # Errors
 ///
@@ -88,10 +80,7 @@ pub async fn backup_now(active: tauri::State<'_, ActiveState>) -> Result<BackupS
         .map_err(|e| AppError::Internal(format!("backup task failed: {e}")))?
 }
 
-/// Write a backup archive of the live database to `path` (manual export,
-/// M11.3). The path comes from the frontend's save dialog.
-///
-/// Uses `spawn_blocking` because the snapshot + write are blocking I/O.
+/// The path comes from the frontend save dialog.
 ///
 /// # Errors
 ///
@@ -112,11 +101,9 @@ pub async fn export_backup_to_file(
     .map_err(|e| AppError::Internal(format!("export task failed: {e}")))?
 }
 
-/// Verify + stage a manual import, then restart the app; the swap happens
-/// during the next activation, before the store opens (restarting is the
-/// safe way to replace the database file under the live store).
-///
-/// On success this never returns: the process restarts.
+/// The swap happens during the next activation, before the store opens
+/// (restarting is the safe way to replace the database file under the live
+/// store).
 ///
 /// # Errors
 ///
@@ -149,9 +136,11 @@ mod tests {
     use crate::state::{ActiveState, AppState};
     use crate::test_support::make_scheduler_stack;
 
-    /// A mock app with a managed, pre-filled `ActiveState` on a real
-    /// (temp-dir) database and the noop backup target — deterministic
-    /// regardless of compiled creds.
+    const RESTORE_NOTICE_AT: &str = "2026-07-12T10:00:00+00:00";
+    const ZIP_MAGIC: &[u8] = b"PK";
+
+    /// Noop backup target keeps the test deterministic regardless of compiled
+    /// creds.
     fn backup_app(restore_notice: Option<String>) -> (TempDir, tauri::App<MockRuntime>) {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("apreswork.db");
@@ -188,14 +177,11 @@ mod tests {
 
     #[test]
     fn get_backup_status_reports_disconnected_and_the_restore_notice() {
-        let (_dir, app) = backup_app(Some("2026-07-12T10:00:00+00:00".to_owned()));
+        let (_dir, app) = backup_app(Some(RESTORE_NOTICE_AT.to_owned()));
         let status = get_backup_status(app.state()).expect("status");
         assert!(!status.enabled);
         assert!(!status.connected);
-        assert_eq!(
-            status.restored_this_run.as_deref(),
-            Some("2026-07-12T10:00:00+00:00")
-        );
+        assert_eq!(status.restored_this_run.as_deref(), Some(RESTORE_NOTICE_AT));
     }
 
     #[test]
@@ -222,8 +208,7 @@ mod tests {
             .await
             .expect("export");
         let bytes = std::fs::read(&dest).expect("read export");
-        assert_ne!(bytes, [] as [u8; 0]);
-        assert_eq!(&bytes[0..2], b"PK", "must be a zip archive");
+        assert!(bytes.starts_with(ZIP_MAGIC), "must be a zip archive");
     }
 
     // `import_backup_from_file`'s happy path calls `app.restart()` (process

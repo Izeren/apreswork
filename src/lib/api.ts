@@ -328,17 +328,14 @@ export function deleteProfile(id: string): Promise<void> {
   return invoke('delete_profile', { id });
 }
 
-/** Switch the active profile in place; resolves with the new active profile. */
+/** Switch the active profile in place. */
 export function switchProfile(id: string): Promise<ActiveProfile> {
   return invoke('switch_profile', { id });
 }
 
 /**
- * Extract a user-facing message from a failed API call.
- *
- * Backend errors cross IPC as `{ error, message }`. Only error kinds in
- * `allowedKinds` are surfaced verbatim; every other kind falls back to the
- * caller's generic string so internal details never reach toasts.
+ * Kinds not in `allowedKinds` fall back to the caller's generic string so
+ * internal details never reach toasts.
  */
 function errorMessage(e: unknown, fallback: string, allowedKinds: string[]): string {
   if (typeof e === 'object' && e !== null && 'error' in e && 'message' in e) {
@@ -359,16 +356,13 @@ function errorMessageFn(allowedKinds: string[]): (e: unknown, fallback: string) 
   return (e, fallback) => errorMessage(e, fallback, allowedKinds);
 }
 
-/** Surfaces `validation` messages only; all other kinds fall back to `fallback`. */
+/** See errorMessage. */
 export const apiErrorMessage = errorMessageFn(['validation']);
 
 /**
- * Like `apiErrorMessage`, but also surfaces `calendar_sync` messages.
- *
  * Calendar sync messages are sanitized at construction (status codes / "network
  * error" only — never tokens or URLs) and are safe to display verbatim.
  */
 export const syncErrorMessage = errorMessageFn(['validation', 'calendar_sync']);
 
-/** Like `syncErrorMessage`, but surfaces `backup` messages instead. */
 export const backupErrorMessage = errorMessageFn(['validation', 'backup']);

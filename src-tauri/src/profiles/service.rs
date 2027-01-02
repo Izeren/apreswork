@@ -15,6 +15,8 @@ use chrono::{DateTime, Utc};
 use crate::error::AppError;
 use crate::profiles::registry::{self, ProfileEntry, ProfilesRegistry};
 
+/// Trims `name` and returns the trimmed text.
+/// Gives `AppError::Validation` when the trimmed name is empty.
 fn validate_profile_name(name: &str) -> Result<&str, AppError> {
     let name = name.trim();
     if name.is_empty() {
@@ -25,6 +27,8 @@ fn validate_profile_name(name: &str) -> Result<&str, AppError> {
     Ok(name)
 }
 
+/// Gives `AppError::Validation` when another profile has the same name, ignoring ASCII case.
+/// The profile with id `exclude_id` is skipped, so a profile keeps its own name.
 fn check_name_not_duplicate(
     registry: &ProfilesRegistry,
     name: &str,
@@ -42,9 +46,16 @@ fn check_name_not_duplicate(
     Ok(())
 }
 
-/// Find `id`'s index in `registry.profiles`, or [`AppError::NotFound`].
-/// Shared by [`rename_profile`] and [`delete_profile`], which both need the
-/// index (not just the entry) to mutate/remove in place.
+/// A time-ordered id stamped from the caller's `now`, never the wall clock.
+/// A `now` before the Unix epoch uses 0 seconds.
+pub(crate) fn profile_id_at(now: DateTime<Utc>) -> uuid::Uuid {
+    let seconds = u64::try_from(now.timestamp()).unwrap_or_default();
+    let stamp = uuid::Timestamp::from_unix(uuid::NoContext, seconds, now.timestamp_subsec_nanos());
+    uuid::Uuid::new_v7(stamp)
+}
+
+/// Returns the index, not the entry, because callers mutate or remove in place.
+/// Gives `AppError::NotFound` with entity `Profile` when no profile has `id`.
 fn find_profile_index(registry: &ProfilesRegistry, id: &str) -> Result<usize, AppError> {
     registry
         .profiles
@@ -56,13 +67,14 @@ fn find_profile_index(registry: &ProfilesRegistry, id: &str) -> Result<usize, Ap
         })
 }
 
-/// Create a profile: validated name, fresh uuid7 id, and an empty profile
-/// directory. Appends to the registry and saves it.
+/// Adds a profile named `name` with an id stamped from `now`, and returns it with the trimmed name.
+/// Creates the profile directory and saves the registry.
+/// When the save fails, `registry` keeps the new entry and the directory stays on disk.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Validation`] for an empty or duplicate name (case
-/// insensitive) and [`AppError::Internal`] on filesystem failure.
+/// Returns [`AppError::Validation`] for an empty or duplicate name (ignoring ASCII case) and
+/// [`AppError::Internal`] on filesystem or serialization failure.
 pub fn create_profile(
     registry: &mut ProfilesRegistry,
     data_dir: &Path,
@@ -72,7 +84,7 @@ pub fn create_profile(
     let name = validate_profile_name(name)?;
     check_name_not_duplicate(registry, name, None)?;
     let entry = ProfileEntry {
-        id: uuid::Uuid::now_v7().to_string(),
+        id: profile_id_at(now).to_string(),
         name: name.to_owned(),
         created_at: now,
     };
@@ -83,14 +95,16 @@ pub fn create_profile(
     Ok(entry)
 }
 
-/// Rename a profile: same name validation as [`create_profile`], with the
+/// Same name validation as [`create_profile`], with the
 /// profile itself excluded from the duplicate check (so a pure case change
 /// like "default" → "Default" is allowed).
+/// When the save fails, `registry` keeps the new name.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::NotFound`] for an unknown id and
-/// [`AppError::Validation`] for an empty or duplicate name.
+/// Returns [`AppError::NotFound`] for an unknown id,
+/// [`AppError::Validation`] for an empty or duplicate name, and
+/// [`AppError::Internal`] when the registry cannot be saved.
 pub fn rename_profile(
     registry: &mut ProfilesRegistry,
     data_dir: &Path,
@@ -105,15 +119,15 @@ pub fn rename_profile(
     Ok(registry.profiles[idx].clone())
 }
 
-/// Delete a profile: its data directory is removed first, then the registry
-/// entry. Deletion destroys the profile's data — the UI confirms before
-/// calling this. If the directory removal fails the registry is left
-/// untouched, so the profile stays listed and the deletion can be retried.
+/// Removes the profile and its directory, if the directory exists.
+/// Clears `last_used` when it names this profile.
+/// The UI confirms before calling this.
+/// When the save fails, the directory is already removed and `registry` is already changed.
 ///
 /// # Errors
 ///
 /// Returns [`AppError::NotFound`] for an unknown id and
-/// [`AppError::Internal`] on filesystem failure.
+/// [`AppError::Internal`] on filesystem or serialization failure.
 pub fn delete_profile(
     registry: &mut ProfilesRegistry,
     data_dir: &Path,
@@ -136,18 +150,14 @@ pub fn delete_profile(
 ///
 /// # Errors
 ///
-/// Returns [`AppError::NotFound`] for an unknown id.
+/// Returns [`AppError::NotFound`] for an unknown id and
+/// [`AppError::Internal`] when the registry cannot be saved.
 pub fn mark_last_used(
     registry: &mut ProfilesRegistry,
     data_dir: &Path,
     id: &str,
 ) -> Result<(), AppError> {
-    if registry.find(id).is_none() {
-        return Err(AppError::NotFound {
-            entity: "Profile".to_owned(),
-            id: id.to_owned(),
-        });
-    }
+    find_profile_index(registry, id)?;
     registry.last_used = Some(id.to_owned());
     registry::save(data_dir, registry)
 }
@@ -162,23 +172,28 @@ mod tests {
     use crate::error::AppError;
     use crate::profiles::registry::{self, ProfileEntry, ProfilesRegistry};
 
+    /// A fixed instant, so tests do not read the wall clock.
     fn now() -> chrono::DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 7, 12, 12, 0, 0).unwrap()
     }
 
+    /// Returns a temp data dir and an empty registry.
+    /// The directory is deleted when the returned `TempDir` drops, so the caller keeps it alive.
+    /// Panics when the temp dir cannot be created.
     fn empty_registry() -> (TempDir, ProfilesRegistry) {
         (
             tempdir().expect("tempdir"),
             ProfilesRegistry {
-                version: 1,
+                version: registry::REGISTRY_VERSION,
                 last_used: None,
                 profiles: vec![],
             },
         )
     }
 
-    /// A fresh registry with one profile ("Bob") created and marked as
-    /// last-used. Shared setup for tests that need a pre-marked profile.
+    /// Returns a temp data dir, a registry with one profile that is marked as last used, and that
+    /// profile. The directory is deleted when the returned `TempDir` drops, so the caller keeps it
+    /// alive. Panics when the temp dir or the profile cannot be created, or the mark fails.
     fn registry_with_marked_profile() -> (TempDir, ProfilesRegistry, ProfileEntry) {
         let (dir, mut registry) = empty_registry();
         let created = create_profile(&mut registry, dir.path(), "Bob", now()).expect("create");

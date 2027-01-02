@@ -9,6 +9,8 @@
 
 use tauri::Manager as _;
 
+use traits::clock::{ClockProvider as _, SystemClock};
+
 pub mod api;
 pub mod backup;
 pub mod calendar;
@@ -24,19 +26,34 @@ pub mod state;
 mod test_support;
 pub mod traits;
 
-const GRACEFUL_EXIT_BACKUP_TIMEOUT_SECS: u64 = 5;
+fn backup_context(state: &state::AppState) -> services::backup::BackupContext {
+    services::backup::BackupContext {
+        store: state.store.clone(),
+        target: state.backup.clone(),
+        profile_dir: state.profile_dir.clone(),
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
-/// The store is created in `activate_profile` at startup for the last-used
-/// profile. The frontend gate is only a fallback (activation failure or empty
-/// registry).
+/// Starts the Tauri application and blocks until it exits.
+///
+/// Creates the app data and config directories and loads or adopts the profile
+/// registry. Starts the background trigger and backup timers and the REST API
+/// server, then activates the startup profile when one is saved. A failed server
+/// start or profile activation is logged, and the app keeps running. The log
+/// plugin is added in debug builds only. On exit, exports a bounded final backup
+/// of the active profile when one is active.
 ///
 /// # Panics
 ///
 /// Panics if the Tauri runtime fails to start (e.g., missing system
-/// dependencies, invalid configuration, or display server unavailable).
+/// dependencies, invalid configuration, or display server unavailable). Panics
+/// when setup fails: the data or config directory cannot be found or created,
+/// `profiles::adoption::load_or_adopt` gives an error, or the log plugin of a
+/// debug build cannot start.
 #[allow(clippy::too_many_lines)] // length is the declarative command registration list, not logic
 pub fn run() {
+    let clock = SystemClock;
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
@@ -107,7 +124,7 @@ pub fn run() {
             commands::credentials_commands::save_google_client_credentials,
             commands::opener_commands::open_external_url,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
                     tauri_plugin_log::Builder::default()
@@ -121,11 +138,7 @@ pub fn run() {
             let config_dir = app.path().app_config_dir()?;
             std::fs::create_dir_all(&config_dir)?;
 
-            // Data-touching activation (DB open, restore check) happens in
-            // activate_profile — only after a profile is picked
-            // (profiles::activate module docs).
-            let registry =
-                profiles::adoption::load_or_adopt(&data_dir, &config_dir, chrono::Utc::now())?;
+            let registry = profiles::adoption::load_or_adopt(&data_dir, &config_dir, clock.now())?;
             let fast_path = registry.startup_profile().cloned();
             let profiles_state =
                 std::sync::Arc::new(profiles::ProfilesState::new(data_dir.clone(), registry));
@@ -145,13 +158,7 @@ pub fn run() {
             {
                 let slot = active.clone();
                 services::backup::start_backup_timer(
-                    move || {
-                        slot.get_opt().map(|s| services::backup::BackupContext {
-                            store: s.store.clone(),
-                            target: s.backup.clone(),
-                            profile_dir: s.profile_dir.clone(),
-                        })
-                    },
+                    move || slot.get_opt().map(|s| backup_context(&s)),
                     services::backup::BACKUP_TIMER_POLL,
                 );
             }
@@ -168,6 +175,7 @@ pub fn run() {
                 }
             });
 
+            // Data-touching activation: see profiles::activate.
             if let Some(entry) = fast_path {
                 // Best-effort: on failure the slot stays empty and
                 // the frontend falls back to the profile gate (retry there).
@@ -175,7 +183,7 @@ pub fn run() {
                     app.handle(),
                     &data_dir,
                     &entry,
-                    chrono::Utc::now(),
+                    clock.now(),
                     startup_creds,
                 ) {
                     log::error!(
@@ -189,7 +197,7 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
-        .run(|app_handle, event| {
+        .run(move |app_handle, event| {
             // Graceful-exit backup (Decision 5): a bounded final export so
             // close-laptop-A-open-laptop-B doesn't lose the last minutes.
             // `try_state`: setup manages the slot, but it may still be empty
@@ -199,12 +207,13 @@ pub fn run() {
                     .try_state::<state::ActiveState>()
                     .map(|s| s.inner().clone());
                 if let Some(app_state) = active.and_then(|s| s.get_opt()) {
+                    let context = backup_context(&app_state);
                     services::backup::export_on_exit(
-                        app_state.store.clone(),
-                        app_state.backup.clone(),
-                        app_state.profile_dir.clone(),
-                        std::time::Duration::from_secs(GRACEFUL_EXIT_BACKUP_TIMEOUT_SECS),
-                        chrono::Utc::now(),
+                        context.store,
+                        context.target,
+                        context.profile_dir,
+                        services::backup::FINAL_EXPORT_TIMEOUT,
+                        clock.now(),
                     );
                 }
             }

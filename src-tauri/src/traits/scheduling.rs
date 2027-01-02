@@ -2,11 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Scheduling trait interface.
-//!
-//! Defines the pure algorithmic contract for the scheduling engine. The
-//! [`Scheduler`] trait accepts a self-contained [`ScheduleInput`] and returns
-//! a [`ScheduleResult`] with placed [`Chunk`]s and any [`ScheduleWarning`]s.
-//! All domain-specific types used by the trait are defined in this module.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -72,23 +67,22 @@ pub struct ScheduleInput {
 
 /// Pure scheduling algorithm contract.
 ///
-/// Implementations must be stateless with respect to scheduling decisions —
-/// all input is provided via [`ScheduleInput`] and all output is returned in
-/// [`ScheduleResult`]. Implementations must be `Send + Sync` so they can be
-/// held in Tauri shared state.
+/// Implementations must be stateless with respect to scheduling decisions, and must be
+/// `Send + Sync` so they can be held in Tauri shared state.
 ///
-/// # Errors
-///
-/// Returns [`AppError::Internal`] if the algorithm encounters an irrecoverable
-/// internal inconsistency. Soft failures (deadline violations, unschedulable
-/// tasks) are reported as [`ScheduleWarning`]s in the result, not as errors.
+/// Soft failures (deadline violations, unschedulable tasks) are reported as
+/// [`ScheduleWarning`]s in the result, not as errors.
 pub trait Scheduler: Send + Sync {
-    /// Run the scheduling algorithm over the given input.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Internal`] on irrecoverable algorithmic failure.
     fn schedule(&self, input: ScheduleInput) -> Result<ScheduleResult, AppError>;
+}
+
+/// Unscheduled minutes of `task`: duration − logged − `fixed_minutes`, floored at 0.
+#[must_use]
+pub(crate) fn remaining_minutes(task: &Task, fixed_minutes: i64) -> i64 {
+    (task.duration_minutes - task.time_logged_minutes - fixed_minutes).max(0)
 }
 
 /// The ONE task ordering used by every scheduling pipeline: priority
@@ -99,9 +93,9 @@ pub trait Scheduler: Send + Sync {
 /// this function — the cascade's convergence argument depends on the two
 /// sorts agreeing (a processed task can only displace unprocessed tasks).
 ///
-/// `remaining` maps a task id to its remaining unscheduled minutes
-/// (duration − logged − fixed, floored at 0), which each pipeline computes
-/// from its own view of the fixed chunks.
+/// `remaining` maps a task id to its remaining unscheduled minutes, as
+/// computed by `remaining_minutes` from the pipeline's own view of the fixed
+/// chunks.
 #[must_use]
 pub fn scheduling_order(a: &Task, b: &Task, remaining: impl Fn(&str) -> i64) -> std::cmp::Ordering {
     b.priority
@@ -112,7 +106,7 @@ pub fn scheduling_order(a: &Task, b: &Task, remaining: impl Fn(&str) -> i64) -> 
 }
 
 /// Compare two optional deadlines: `Some(earlier)` < `Some(later)`, `None`
-/// sorts last (greatest).
+/// sorts last (greatest), and two `None` values compare equal.
 fn cmp_deadline_option(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> std::cmp::Ordering {
     match (a, b) {
         (Some(da), Some(db)) => da.cmp(&db),
@@ -134,6 +128,20 @@ mod tests {
     use crate::domain::enums::Priority;
     use crate::domain::models::Task;
 
+    const FLAT_REMAINING_MIN: i64 = 60;
+    const SHORT_REMAINING_MIN: i64 = 30;
+    const LONG_REMAINING_MIN: i64 = 120;
+    const LOGGED_REMAINING_MIN: i64 = 30;
+    const SHORTEST_REMAINING_MIN: i64 = 15;
+    const JANUARY_DEADLINE_RFC3339: &str = "2026-01-01T00:00:00Z";
+    const MARCH_DEADLINE_RFC3339: &str = "2026-03-01T00:00:00Z";
+    const APRIL_DEADLINE_RFC3339: &str = "2026-04-01T00:00:00Z";
+    const JUNE_DEADLINE_RFC3339: &str = "2026-06-01T00:00:00Z";
+    const AUGUST_DEADLINE_RFC3339: &str = "2026-08-01T00:00:00Z";
+    const FAR_DEADLINE_RFC3339: &str = "2030-01-01T00:00:00Z";
+
+    /// Builds a test task with the given id, priority, deadline, and title.
+    /// `deadline` is an RFC 3339 string or `None`; text that does not parse panics.
     fn task(id: &str, priority: Priority, deadline: Option<&str>, title: &str) -> Task {
         let mut t = Task::test_default().with_id(id);
         t.priority = priority;
@@ -142,31 +150,29 @@ mod tests {
         t
     }
 
-    /// A `remaining` lookup where every task has the same remaining minutes.
     fn flat_remaining(_: &str) -> i64 {
-        60
+        FLAT_REMAINING_MIN
     }
 
     #[test]
     fn priority_dominates_all_other_keys() {
-        // The Critical task loses the deadline and title keys — priority must
-        // still win (lower-order keys are short-circuited entirely).
-        let a = task("a", Priority::Critical, Some("2030-01-01T00:00:00Z"), "zz");
-        let b = task("b", Priority::Low, Some("2026-01-01T00:00:00Z"), "aa");
+        // Priority must still win when the lower-order keys favor the other task.
+        let a = task("a", Priority::Critical, Some(FAR_DEADLINE_RFC3339), "zz");
+        let b = task("b", Priority::Low, Some(JANUARY_DEADLINE_RFC3339), "aa");
         assert_eq!(scheduling_order(&a, &b, flat_remaining), Ordering::Less);
         assert_eq!(scheduling_order(&b, &a, flat_remaining), Ordering::Greater);
     }
 
     #[test_case(
-        Some("2026-01-01T00:00:00Z"), Some("2026-06-01T00:00:00Z"), Ordering::Less;
+        Some(JANUARY_DEADLINE_RFC3339), Some(JUNE_DEADLINE_RFC3339), Ordering::Less;
         "earlier_deadline_first"
     )]
     #[test_case(
-        Some("2030-01-01T00:00:00Z"), None, Ordering::Less;
+        Some(FAR_DEADLINE_RFC3339), None, Ordering::Less;
         "some_deadline_before_none"
     )]
     #[test_case(
-        None, Some("2026-01-01T00:00:00Z"), Ordering::Greater;
+        None, Some(JANUARY_DEADLINE_RFC3339), Ordering::Greater;
         "none_deadline_sorts_last"
     )]
     fn deadline_breaks_priority_ties(
@@ -183,7 +189,13 @@ mod tests {
     fn shorter_remaining_breaks_deadline_ties() {
         let a = task("a", Priority::Medium, None, "same");
         let b = task("b", Priority::Medium, None, "same");
-        let remaining = |id: &str| if id == "a" { 30 } else { 120 };
+        let remaining = |id: &str| {
+            if id == "a" {
+                SHORT_REMAINING_MIN
+            } else {
+                LONG_REMAINING_MIN
+            }
+        };
         assert_eq!(scheduling_order(&a, &b, remaining), Ordering::Less);
         assert_eq!(scheduling_order(&b, &a, remaining), Ordering::Greater);
     }
@@ -197,8 +209,8 @@ mod tests {
 
     #[test]
     fn identical_keys_compare_equal() {
-        let a = task("a", Priority::Medium, Some("2026-08-01T00:00:00Z"), "same");
-        let b = task("b", Priority::Medium, Some("2026-08-01T00:00:00Z"), "same");
+        let a = task("a", Priority::Medium, Some(AUGUST_DEADLINE_RFC3339), "same");
+        let b = task("b", Priority::Medium, Some(AUGUST_DEADLINE_RFC3339), "same");
         assert_eq!(scheduling_order(&a, &b, flat_remaining), Ordering::Equal);
     }
 
@@ -209,21 +221,28 @@ mod tests {
     fn shuffled_fixture_sorts_to_canonical_order() {
         let mut tasks = [
             task("t4", Priority::High, None, "beta"),
-            task("t6", Priority::Low, Some("2026-01-01T00:00:00Z"), "gamma"),
-            task("t2", Priority::High, Some("2026-03-01T00:00:00Z"), "any"),
+            task("t6", Priority::Low, Some(JANUARY_DEADLINE_RFC3339), "gamma"),
+            task("t2", Priority::High, Some(MARCH_DEADLINE_RFC3339), "any"),
             task("t5", Priority::High, None, "alpha"),
             task("t1", Priority::Critical, None, "zeta"),
-            task("t3", Priority::High, Some("2026-04-01T00:00:00Z"), "any"),
+            task("t3", Priority::High, Some(APRIL_DEADLINE_RFC3339), "any"),
         ];
-        let remaining_by_task: HashMap<&str, i64> =
-            HashMap::from([("t4", 30), ("t5", 30), ("t6", 15)]);
+        let remaining_by_task: HashMap<&str, i64> = HashMap::from([
+            ("t4", LOGGED_REMAINING_MIN),
+            ("t5", LOGGED_REMAINING_MIN),
+            ("t6", SHORTEST_REMAINING_MIN),
+        ]);
         tasks.sort_by(|a, b| {
-            scheduling_order(a, b, |id| remaining_by_task.get(id).copied().unwrap_or(60))
+            scheduling_order(a, b, |id| {
+                remaining_by_task
+                    .get(id)
+                    .copied()
+                    .unwrap_or(FLAT_REMAINING_MIN)
+            })
         });
         let order: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
-        // t1: highest priority. t2/t3: deadline order. t4/t5: no deadline,
-        // equal remaining, title order. t6: lowest priority despite the
-        // earliest deadline and smallest remaining.
+        // t6 sorts last despite the earliest deadline and smallest remaining:
+        // priority wins over every later key.
         assert_eq!(order, vec!["t1", "t2", "t3", "t5", "t4", "t6"]);
     }
 }

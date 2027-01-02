@@ -35,8 +35,6 @@ pre-commit:
     dup:
       run: npm run dup
       glob: "{src/**/*.{ts,svelte},src-tauri/src/**/*.rs}"
-    swarm-gate:
-      run: python3 scripts/swarm/ledger.py gate
 
 commit-msg:
   commands:

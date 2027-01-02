@@ -5,7 +5,7 @@
 //! stale-writer guard, the backup-wins restore check that runs before the
 //! store opens, manual file export/import, and the interval/exit triggers.
 //!
-//! All decision logic goes through [`BackupTarget`], so everything here is
+//! Remote reads and writes go through [`BackupTarget`], so the gate logic is
 //! testable with a mock and no test ever talks to a live provider.
 
 pub mod archive;
@@ -21,6 +21,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
+use crate::db::sqlite::UPSERT_CONFIG_SQL;
 use crate::error::AppError;
 use crate::traits::backup::{BackupTarget, RemoteBackupMeta};
 use crate::traits::storage::Store;
@@ -31,11 +32,18 @@ pub const KEY_BACKUP_ENABLED: &str = "backup_enabled";
 pub const KEY_BACKUP_INTERVAL_MINUTES: &str = "backup_interval_minutes";
 /// RFC 3339 instant of the last successful export.
 pub const KEY_LAST_EXPORT_AT: &str = "last_export_at";
-/// Last export/restore problem for the Settings card; empty = none.
+/// Last export/restore problem for the Settings card.
 pub const KEY_LAST_BACKUP_ERROR: &str = "last_backup_error";
+/// Value of [`KEY_LAST_BACKUP_ERROR`] when there is no error.
+pub const BACKUP_ERROR_CLEARED: &str = "";
 
-/// Default interval between automatic exports.
+/// Maximum wait for the final export at a graceful exit and at a profile switch.
+pub const FINAL_EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub const DEFAULT_INTERVAL_MINUTES: i64 = 5;
+const MIN_INTERVAL_MINUTES: i64 = 1;
+const BACKUP_ENABLED_VALUE: &str = "true";
+const BACKUP_DISABLED_VALUE: &str = "false";
 
 /// How often the background thread re-evaluates the export gates.
 pub const BACKUP_TIMER_POLL: Duration = Duration::from_secs(60);
@@ -59,28 +67,39 @@ pub struct BackupStatus {
     pub restored_this_run: Option<String>,
 }
 
+/// Text that is not RFC 3339 gives `None`.
 fn parse_rfc3339_utc(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-/// Read backup bookkeeping. Lenient like sync status: unparseable timestamps
-/// read as `None`, blank error strings read as `None`.
+fn backup_enabled(store: &dyn Store) -> Result<bool, AppError> {
+    Ok(store.get_config_value(KEY_BACKUP_ENABLED)?.as_deref() == Some(BACKUP_ENABLED_VALUE))
+}
+
+/// A missing key or text that is not RFC 3339 gives `None`. A storage read failure gives
+/// `AppError::Database`.
+fn last_export_at(store: &dyn Store) -> Result<Option<DateTime<Utc>>, AppError> {
+    Ok(store
+        .get_config_value(KEY_LAST_EXPORT_AT)?
+        .as_deref()
+        .and_then(parse_rfc3339_utc))
+}
+
+/// Lenient like sync status: unparseable timestamps read as `None`, blank error strings read as
+/// `None`.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Database`] on storage failure.
+/// A storage read failure gives [`AppError::Database`].
 pub fn get_backup_status(
     store: &dyn Store,
     target: &dyn BackupTarget,
     restore_notice: Option<&str>,
 ) -> Result<BackupStatus, AppError> {
-    let enabled = store.get_config_value(KEY_BACKUP_ENABLED)?.as_deref() == Some("true");
-    let last_export_at = store
-        .get_config_value(KEY_LAST_EXPORT_AT)?
-        .as_deref()
-        .and_then(parse_rfc3339_utc);
+    let enabled = backup_enabled(store)?;
+    let last_export_at = last_export_at(store)?;
     let last_backup_error = store
         .get_config_value(KEY_LAST_BACKUP_ERROR)?
         .filter(|s| !s.trim().is_empty());
@@ -93,12 +112,12 @@ pub fn get_backup_status(
     })
 }
 
-/// Opt the profile in or out of automatic backup.
+/// Turns automatic backup on or off for this profile.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Validation`] when enabling without a connected
-/// target, [`AppError::Database`] on storage failure.
+/// Enabling without a connected target gives [`AppError::Validation`], and a storage failure
+/// gives [`AppError::Database`].
 pub fn set_backup_enabled(
     store: &dyn Store,
     target: &dyn BackupTarget,
@@ -109,12 +128,18 @@ pub fn set_backup_enabled(
             "Connect Google before enabling backup.".into(),
         ));
     }
-    store.set_config_value(KEY_BACKUP_ENABLED, if enabled { "true" } else { "false" })
+    store.set_config_value(
+        KEY_BACKUP_ENABLED,
+        if enabled {
+            BACKUP_ENABLED_VALUE
+        } else {
+            BACKUP_DISABLED_VALUE
+        },
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportOutcome {
-    /// A fresh archive was uploaded.
     Uploaded,
     /// The stale-writer guard fired: the remote backup is newer than this
     /// database, so uploading would clobber fresher data (Decision 5).
@@ -130,14 +155,15 @@ fn current_meta(store: &dyn Store) -> Result<RemoteBackupMeta, AppError> {
 
 /// Export now (manual "Back up now" and the gated triggers' final step).
 ///
-/// Applies the stale-writer guard, snapshots + uploads, and records the
-/// bookkeeping: success stamps [`KEY_LAST_EXPORT_AT`] and clears the error;
-/// a guard skip or failure records [`KEY_LAST_BACKUP_ERROR`].
+/// An upload stores `last_export_at` and clears `last_backup_error`. A remote backup that is
+/// newer gives `Ok(SkippedStaleRemote)` and stores the stale-writer warning in
+/// `last_backup_error`.
 ///
 /// # Errors
 ///
 /// Returns [`AppError::Validation`] when the target has no credentials, and
-/// propagates snapshot/upload errors (after recording them).
+/// propagates snapshot/upload errors (after recording them). A storage write that records the
+/// result propagates its error without recording it.
 pub fn export_now(
     store: &dyn Store,
     target: &dyn BackupTarget,
@@ -152,7 +178,7 @@ pub fn export_now(
     match export_inner(store, target, work_dir, now) {
         Ok(ExportOutcome::Uploaded) => {
             store.set_config_value(KEY_LAST_EXPORT_AT, &now.to_rfc3339())?;
-            store.set_config_value(KEY_LAST_BACKUP_ERROR, "")?;
+            store.set_config_value(KEY_LAST_BACKUP_ERROR, BACKUP_ERROR_CLEARED)?;
             Ok(ExportOutcome::Uploaded)
         }
         Ok(ExportOutcome::SkippedStaleRemote) => {
@@ -167,7 +193,9 @@ pub fn export_now(
     }
 }
 
-/// Guard + snapshot + upload, without bookkeeping.
+/// Uploads a backup of the database, without recording the outcome. Returns `SkippedStaleRemote`
+/// without uploading when the remote `last_mutation` is newer than the local one.
+/// A storage, probe, snapshot, or upload error propagates.
 fn export_inner(
     store: &dyn Store,
     target: &dyn BackupTarget,
@@ -186,7 +214,8 @@ fn export_inner(
     Ok(ExportOutcome::Uploaded)
 }
 
-/// Whether the database changed since the last export.
+/// Whether the database changed after the last export. A database with no `last_mutation` is
+/// never dirty. A database with a mutation and no export yet is dirty.
 fn is_dirty(last_mutation: Option<DateTime<Utc>>, last_export: Option<DateTime<Utc>>) -> bool {
     match (last_mutation, last_export) {
         (None, _) => false,
@@ -195,16 +224,20 @@ fn is_dirty(last_mutation: Option<DateTime<Utc>>, last_export: Option<DateTime<U
     }
 }
 
-/// The configured export interval, defaulting (and clamping nonsense) to
-/// [`DEFAULT_INTERVAL_MINUTES`].
+/// The configured export interval. An absent key, an unparseable value, and a value below
+/// [`MIN_INTERVAL_MINUTES`] give [`DEFAULT_INTERVAL_MINUTES`].
+/// A storage read failure gives `AppError::Database`.
 fn interval_minutes(store: &dyn Store) -> Result<i64, AppError> {
     Ok(store
         .get_config_value(KEY_BACKUP_INTERVAL_MINUTES)?
         .and_then(|s| s.trim().parse::<i64>().ok())
-        .filter(|m| *m >= 1)
+        .filter(|m| *m >= MIN_INTERVAL_MINUTES)
         .unwrap_or(DEFAULT_INTERVAL_MINUTES))
 }
 
+/// Runs one export when the gates pass: backup enabled, target available, the interval gate
+/// (only when `enforce_interval` is true), and a dirty database. Returns `None` when a gate
+/// stops the export. Storage and export errors propagate.
 fn gated_export(
     store: &dyn Store,
     target: &dyn BackupTarget,
@@ -212,16 +245,13 @@ fn gated_export(
     now: DateTime<Utc>,
     enforce_interval: bool,
 ) -> Result<Option<ExportOutcome>, AppError> {
-    if store.get_config_value(KEY_BACKUP_ENABLED)?.as_deref() != Some("true") {
+    if !backup_enabled(store)? {
         return Ok(None);
     }
     if !target.is_available() {
         return Ok(None);
     }
-    let last_export = store
-        .get_config_value(KEY_LAST_EXPORT_AT)?
-        .as_deref()
-        .and_then(parse_rfc3339_utc);
+    let last_export = last_export_at(store)?;
     if enforce_interval {
         if let Some(last) = last_export {
             if now - last < chrono::Duration::minutes(interval_minutes(store)?) {
@@ -240,7 +270,8 @@ fn gated_export(
 ///
 /// # Errors
 ///
-/// Propagates [`export_now`] errors (already recorded as bookkeeping).
+/// Storage read errors and a failed write after a successful upload propagate unrecorded.
+/// Snapshot and upload errors propagate after they are recorded as bookkeeping.
 pub fn maybe_export(
     store: &dyn Store,
     target: &dyn BackupTarget,
@@ -255,7 +286,8 @@ pub fn maybe_export(
 ///
 /// # Errors
 ///
-/// Propagates [`export_now`] errors (already recorded as bookkeeping).
+/// Storage read errors and a failed write after a successful upload propagate unrecorded.
+/// Snapshot and upload errors propagate after they are recorded as bookkeeping.
 pub fn export_if_dirty(
     store: &dyn Store,
     target: &dyn BackupTarget,
@@ -291,14 +323,26 @@ pub enum RestoreOutcome {
     },
     /// Nothing was restored; startup proceeds on the local database.
     Skipped(RestoreSkipReason),
-    /// A restore step failed after the decision to restore; the local
-    /// database is untouched and the message goes to the Settings card.
+    /// A restore step failed after the decision to restore; the message goes
+    /// to the Settings card. Local database state: see [`restore_check`].
     Failed(String),
 }
 
+fn stage_verified_archive(bytes: &[u8], profile_dir: &Path) -> Result<PathBuf, AppError> {
+    archive::extract_and_verify(bytes, profile_dir, crate::db::migrations::current_version())
+}
+
+/// A removal error is ignored, because the caller reports the first error.
+fn discard_staged(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
 /// Backup-wins restore check, run during profile activation BEFORE the store
-/// opens. Never returns `Err`: every failure keeps the local database and
-/// startup continues (Decision 4).
+/// opens. It replaces the local database when backup is enabled and the remote backup is newer,
+/// and gives [`RestoreOutcome::Skipped`] when it does not try.
+/// A download, verify, or swap failure gives [`RestoreOutcome::Failed`]. The local database stays
+/// in place, unless a failed swap also fails to roll back: then it is in the `.pre-restore` copy.
+/// Startup continues (Decision 4).
 #[must_use]
 pub fn restore_check(
     profile_dir: &Path,
@@ -309,7 +353,9 @@ pub fn restore_check(
         return RestoreOutcome::Skipped(RestoreSkipReason::NotConnected);
     }
     let db_path = profile_dir.join(archive::DB_ENTRY_NAME);
-    if archive::read_local_config_value(&db_path, KEY_BACKUP_ENABLED).as_deref() != Some("true") {
+    if archive::read_local_config_value(&db_path, KEY_BACKUP_ENABLED).as_deref()
+        != Some(BACKUP_ENABLED_VALUE)
+    {
         return RestoreOutcome::Skipped(RestoreSkipReason::BackupDisabled);
     }
     let remote = match target.get_meta(now) {
@@ -329,16 +375,12 @@ pub fn restore_check(
         Ok(bytes) => bytes,
         Err(e) => return RestoreOutcome::Failed(format!("backup download failed: {e}")),
     };
-    let verified = match archive::extract_and_verify(
-        &zip_bytes,
-        profile_dir,
-        crate::db::migrations::current_version(),
-    ) {
+    let verified = match stage_verified_archive(&zip_bytes, profile_dir) {
         Ok(path) => path,
         Err(e) => return RestoreOutcome::Failed(e.to_string()),
     };
     if let Err(e) = archive::swap_in_database(profile_dir, &verified) {
-        let _ = fs::remove_file(&verified);
+        discard_staged(&verified);
         return RestoreOutcome::Failed(e.to_string());
     }
     RestoreOutcome::Restored {
@@ -346,28 +388,30 @@ pub fn restore_check(
     }
 }
 
+/// Writes a backup zip of the store to `dest`.
+///
 /// # Errors
 ///
-/// Returns [`AppError::Backup`] on snapshot/archive/write failure.
+/// A snapshot failure gives [`AppError::Database`], and an archive or write failure gives
+/// [`AppError::Backup`].
 pub fn export_to_file(store: &dyn Store, dest: &Path, work_dir: &Path) -> Result<(), AppError> {
     let zip_bytes = archive::build_backup_zip(store, work_dir)?;
     fs::write(dest, zip_bytes)
         .map_err(|e| AppError::Backup(format!("could not write backup file: {e}")))
 }
 
-/// Verify an import archive and stage it for the next activation.
-///
-/// The manual flavor of restore: freshness is ignored (explicit user intent
-/// wins). The staged database gets `last_mutation = now` so it becomes the
-/// newest state — otherwise the stale-writer guard would wedge uploads
-/// behind a Drive backup that the user just chose to abandon. The swap
-/// itself happens in [`apply_pending_import`] before the store opens; the
+/// The manual flavor of restore: freshness is ignored (explicit user intent wins). The staged
+/// database gets `last_mutation = now` so it becomes the newest state — otherwise the
+/// stale-writer guard would wedge uploads behind a Drive backup that the user just chose to
+/// abandon. The swap itself happens in [`apply_pending_import`] before the store opens; the
 /// caller restarts the app after staging.
+///
+/// A previously staged import is replaced.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Backup`] when the archive fails verification or
-/// staging fails; the live database is untouched either way.
+/// Archive verification or staging failure gives [`AppError::Backup`], and the live database is
+/// untouched.
 pub fn stage_import(
     zip_path: &Path,
     profile_dir: &Path,
@@ -375,47 +419,38 @@ pub fn stage_import(
 ) -> Result<(), AppError> {
     let bytes = fs::read(zip_path)
         .map_err(|e| AppError::Backup(format!("could not read import file: {e}")))?;
-    let verified = archive::extract_and_verify(
-        &bytes,
-        profile_dir,
-        crate::db::migrations::current_version(),
-    )?;
+    let verified = stage_verified_archive(&bytes, profile_dir)?;
     if let Err(e) = stamp_last_mutation(&verified, now) {
-        let _ = fs::remove_file(&verified);
+        discard_staged(&verified);
         return Err(e);
     }
     let pending = profile_dir.join(archive::PENDING_IMPORT);
-    if pending.exists() {
-        if let Err(e) = fs::remove_file(&pending) {
-            let _ = fs::remove_file(&verified);
-            return Err(AppError::Backup(format!(
-                "could not clear a previously staged import: {e}"
-            )));
-        }
-    }
-    fs::rename(&verified, &pending)
-        .map_err(|e| AppError::Backup(format!("could not stage import: {e}")))
+    fs::rename(&verified, &pending).map_err(|e| {
+        discard_staged(&verified);
+        AppError::Backup(format!("could not stage import: {e}"))
+    })
 }
 
-/// Mark a staged database as the newest state (see [`stage_import`]).
+/// Writes `now` as the `last_mutation` of the staged database at `db_path`. A database that
+/// cannot be opened or written gives `AppError::Backup`.
 fn stamp_last_mutation(db_path: &Path, now: DateTime<Utc>) -> Result<(), AppError> {
     let conn = rusqlite::Connection::open(db_path)
         .map_err(|e| AppError::Backup(format!("could not open staged import: {e}")))?;
     conn.execute(
-        "INSERT OR REPLACE INTO config (key, value) VALUES ('last_mutation', ?1)",
-        rusqlite::params![now.to_rfc3339()],
+        UPSERT_CONFIG_SQL,
+        rusqlite::params![archive::KEY_LAST_MUTATION, now.to_rfc3339()],
     )
     .map_err(|e| AppError::Backup(format!("could not stamp staged import: {e}")))?;
     Ok(())
 }
 
-/// Apply a staged manual import, if one exists. Runs during profile
-/// activation before the store opens; returns whether a swap happened.
+/// Runs during profile activation before the store opens. Returns `false` when nothing is
+/// staged and `true` after the swap.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Backup`] when the swap fails (the staged file is
-/// left in place for the next attempt).
+/// A failed swap gives [`AppError::Backup`] and leaves the staged file in place for the next
+/// attempt.
 pub fn apply_pending_import(profile_dir: &Path) -> Result<bool, AppError> {
     let pending = profile_dir.join(archive::PENDING_IMPORT);
     if !pending.exists() {
@@ -425,22 +460,18 @@ pub fn apply_pending_import(profile_dir: &Path) -> Result<bool, AppError> {
     Ok(true)
 }
 
-/// Everything the interval-export timer needs from the active profile.
-///
-/// The timer thread is process-scoped and re-resolves this per tick, so an
-/// in-process profile switch redirects subsequent exports to the new
-/// profile's store and target without restarting the thread.
 #[derive(Clone)]
 pub struct BackupContext {
-    /// The active profile's store.
     pub store: Arc<dyn Store + Send + Sync>,
-    /// The active profile's backup target.
     pub target: Arc<dyn BackupTarget>,
     /// The active profile's data directory (zip staging).
     pub profile_dir: PathBuf,
 }
 
-/// One timer tick against the resolved context (`None` skips the tick).
+/// Runs one interval export and logs its outcome. `None` (no profile unlocked, or a switch in
+/// flight) skips the tick.
+/// The gates of `maybe_export` can still skip the export, and a skipped export logs nothing.
+/// An export that runs records its outcome in the store.
 fn backup_timer_tick(context: Option<BackupContext>, now: DateTime<Utc>) {
     if let Some(ctx) = context {
         log_outcome(
@@ -455,11 +486,13 @@ fn backup_timer_tick(context: Option<BackupContext>, now: DateTime<Utc>) {
     }
 }
 
-/// Spawn the interval-export daemon thread (Decision 5). Errors are logged,
-/// never propagated — backup must not interrupt the user. `poll` is
-/// [`BACKUP_TIMER_POLL`] in production, injected so tests can observe a tick.
-/// Each tick resolves the active profile's [`BackupContext`] fresh; `None`
-/// (no profile unlocked, or a switch in flight) skips the tick.
+/// Errors are logged, never propagated — backup must not interrupt the user
+/// (Decision 5). `poll` is [`BACKUP_TIMER_POLL`] in production, injected so
+/// tests can observe a tick.
+///
+/// Spawns a detached thread that never stops; each `poll` it calls `resolve` and runs one
+/// interval export. An in-process profile switch thus redirects later exports without a restart
+/// of the thread.
 pub fn start_backup_timer<F>(resolve: F, poll: Duration)
 where
     F: Fn() -> Option<BackupContext> + Send + 'static,
@@ -473,6 +506,9 @@ where
 /// Best-effort final export on graceful exit, bounded by `timeout`
 /// (Decision 5): the export runs on a worker thread and the exit proceeds
 /// when it finishes or the timeout elapses, whichever comes first.
+///
+/// Export errors, a timeout, and a worker thread that ends without a result are logged as
+/// warnings, never returned. A timed-out export is not cancelled.
 pub fn export_on_exit(
     store: Arc<dyn Store + Send + Sync>,
     target: Arc<dyn BackupTarget>,
@@ -487,12 +523,16 @@ pub fn export_on_exit(
     });
     match receiver.recv_timeout(timeout) {
         Ok(result) => log_outcome("exit", result),
-        Err(_) => {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             log::warn!("backup: exit export timed out — the interval timer bounds the loss");
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            log::warn!("backup: exit export thread ended without a result");
         }
     }
 }
 
+/// Logs the result of one trigger. `Ok(None)` logs nothing.
 fn log_outcome(trigger: &str, result: Result<Option<ExportOutcome>, AppError>) {
     match result {
         Ok(Some(ExportOutcome::Uploaded)) => log::info!("backup: {trigger} export uploaded"),

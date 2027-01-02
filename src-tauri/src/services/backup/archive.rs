@@ -5,9 +5,9 @@
 //! format, verify-before-swap, and the pre-open database peeks used by the
 //! restore check.
 //!
-//! The archive format is deliberately rigid (Decision 2): exactly one entry
-//! named `apreswork.db`. Nothing else from the profile directory is ever
-//! read into an archive — in particular `google_auth.json` (M11.6).
+//! The archive format is deliberately rigid (Decision 2): the database is the
+//! only file ever read from the profile directory into an archive — in
+//! particular never `google_auth.json` (M11.6).
 
 use std::fs;
 use std::io::Write as _;
@@ -28,27 +28,22 @@ pub(crate) const SNAPSHOT_TMP: &str = "apreswork.db.export-snapshot";
 /// Scratch name for the extracted database while it is being verified.
 pub(crate) const RESTORE_TMP: &str = "apreswork.db.restore-verify";
 
+/// Marks the replaced database that a restore keeps.
+pub(crate) const PRE_RESTORE_SUFFIX: &str = ".pre-restore";
+pub(super) const WAL_SUFFIX: &str = "-wal";
+pub(super) const SHM_SUFFIX: &str = "-shm";
+
 /// A verified database staged by a manual import, applied (swapped in) at
 /// the next profile activation before the store opens.
 pub const PENDING_IMPORT: &str = "apreswork.db.pending-import";
 
-/// Snapshot the live database and wrap it in a single-entry zip.
-///
-/// The snapshot is taken with `VACUUM INTO` (consistent under WAL), zipped
-/// as [`DB_ENTRY_NAME`], and deleted again; `work_dir` must be writable and
-/// on the same filesystem is not required. Only the snapshot file ever
-/// enters the archive (M11.6).
-///
 /// # Errors
 ///
 /// Returns [`AppError::Database`] when the snapshot fails and
 /// [`AppError::Backup`] when the archive cannot be built.
 pub fn build_backup_zip(store: &dyn Store, work_dir: &Path) -> Result<Vec<u8>, AppError> {
     let snapshot = work_dir.join(SNAPSHOT_TMP);
-    if snapshot.exists() {
-        fs::remove_file(&snapshot)
-            .map_err(|e| AppError::Backup(format!("could not clear stale snapshot: {e}")))?;
-    }
+    remove_if_exists(&snapshot, "stale snapshot")?;
     store.vacuum_into(&snapshot)?;
     let result = zip_single_file(&snapshot);
     // Best-effort cleanup on both paths; the next export clears leftovers.
@@ -56,33 +51,35 @@ pub fn build_backup_zip(store: &dyn Store, work_dir: &Path) -> Result<Vec<u8>, A
     result
 }
 
-/// Zip one file as the archive's sole [`DB_ENTRY_NAME`] entry.
+fn remove_if_exists(path: &Path, what: &str) -> Result<(), AppError> {
+    if path.exists() {
+        fs::remove_file(path).map_err(|e| backup_err(&format!("could not clear {what}"), e))?;
+    }
+    Ok(())
+}
+
+fn backup_err(context: &str, e: impl std::fmt::Display) -> AppError {
+    AppError::Backup(format!("{context}: {e}"))
+}
+
 fn zip_single_file(path: &Path) -> Result<Vec<u8>, AppError> {
-    let bytes =
-        fs::read(path).map_err(|e| AppError::Backup(format!("could not read snapshot: {e}")))?;
+    let bytes = fs::read(path).map_err(|e| backup_err("could not read snapshot", e))?;
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     writer
         .start_file(DB_ENTRY_NAME, options)
-        .map_err(|e| AppError::Backup(format!("could not build backup archive: {e}")))?;
+        .map_err(|e| backup_err("could not build backup archive", e))?;
     writer
         .write_all(&bytes)
-        .map_err(|e| AppError::Backup(format!("could not build backup archive: {e}")))?;
+        .map_err(|e| backup_err("could not write backup archive", e))?;
     let cursor = writer
         .finish()
-        .map_err(|e| AppError::Backup(format!("could not finalize backup archive: {e}")))?;
+        .map_err(|e| backup_err("could not finalize backup archive", e))?;
     Ok(cursor.into_inner())
 }
 
-/// Extract a backup archive and verify the database inside it.
-///
-/// Verification (Decision 4 safety valve 1): the archive must contain
-/// exactly one entry named [`DB_ENTRY_NAME`]; the extracted database must
-/// pass `PRAGMA integrity_check` and carry a readable `schema_version` no
-/// newer than `max_schema_version`. On success the verified file's path is
-/// returned; on any failure the scratch file is removed and the local
-/// database is untouched.
+/// On any failure the local database is untouched.
 ///
 /// # Errors
 ///
@@ -93,7 +90,7 @@ pub fn extract_and_verify(
     max_schema_version: i64,
 ) -> Result<PathBuf, AppError> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
-        .map_err(|e| AppError::Backup(format!("not a valid backup archive: {e}")))?;
+        .map_err(|e| backup_err("not a valid backup archive", e))?;
     if archive.len() != 1 {
         return Err(AppError::Backup(format!(
             "backup archive must contain exactly one entry, found {}",
@@ -102,7 +99,7 @@ pub fn extract_and_verify(
     }
     let mut entry = archive
         .by_index(0)
-        .map_err(|e| AppError::Backup(format!("could not read backup archive entry: {e}")))?;
+        .map_err(|e| backup_err("could not read backup archive entry", e))?;
     // Raw bytes: the decoded name is never an error, so there is nothing to handle.
     let name = entry.name_raw();
     if name != DB_ENTRY_NAME.as_bytes() {
@@ -113,30 +110,30 @@ pub fn extract_and_verify(
     }
 
     let out = work_dir.join(RESTORE_TMP);
-    if out.exists() {
-        fs::remove_file(&out)
-            .map_err(|e| AppError::Backup(format!("could not clear stale restore file: {e}")))?;
-    }
-    let mut file = fs::File::create(&out)
-        .map_err(|e| AppError::Backup(format!("could not write restore file: {e}")))?;
-    std::io::copy(&mut entry, &mut file)
-        .map_err(|e| AppError::Backup(format!("could not extract backup archive: {e}")))?;
-    drop(file);
-
-    if let Err(e) = verify_restored_db(&out, max_schema_version) {
+    remove_if_exists(&out, "stale restore file")?;
+    let extracted =
+        extract_to(&mut entry, &out).and_then(|()| verify_restored_db(&out, max_schema_version));
+    if let Err(e) = extracted {
         let _ = fs::remove_file(&out);
         return Err(e);
     }
     Ok(out)
 }
 
-/// Integrity + schema gate on an extracted database file.
+fn extract_to(entry: &mut impl std::io::Read, out: &Path) -> Result<(), AppError> {
+    let mut file =
+        fs::File::create(out).map_err(|e| backup_err("could not write restore file", e))?;
+    std::io::copy(entry, &mut file)
+        .map_err(|e| backup_err("could not extract backup archive", e))?;
+    Ok(())
+}
+
 fn verify_restored_db(path: &Path, max_schema_version: i64) -> Result<(), AppError> {
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| AppError::Backup(format!("backup database cannot be opened: {e}")))?;
+        .map_err(|e| backup_err("backup database cannot be opened", e))?;
     let check: String = conn
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-        .map_err(|e| AppError::Backup(format!("backup database integrity check failed: {e}")))?;
+        .map_err(|e| backup_err("backup database integrity check failed", e))?;
     if check != "ok" {
         return Err(AppError::Backup(
             "backup database failed its integrity check".into(),
@@ -154,18 +151,10 @@ fn verify_restored_db(path: &Path, max_schema_version: i64) -> Result<(), AppErr
     Ok(())
 }
 
-/// Swap a verified database into place, keeping the replaced one as the
-/// single `*.pre-restore` safety copy (Decision 4 safety valve 2).
-///
-/// The current `apreswork.db` and its WAL sidecars are renamed to
-/// `apreswork.db.pre-restore{,-wal,-shm}` (overwriting the previous safety
-/// copy; stale sidecar copies are removed so the safety copy is never a mix
-/// of two generations), then `verified_db` is renamed in. `verified_db`
-/// must live on the same filesystem — callers stage it in the profile dir.
-///
-/// On failure the already-moved originals are renamed back (best effort),
-/// so the profile keeps a database at the expected path; even if a rollback
-/// rename fails, the safety copy still holds the complete pre-swap data.
+/// Stale sidecar copies are removed so the safety copy is never a mix of two
+/// generations. `verified_db` must live on the same filesystem; callers stage
+/// it in the profile dir. Even if a rollback rename
+/// fails, the safety copy still holds the complete pre-swap data.
 ///
 /// # Errors
 ///
@@ -181,39 +170,30 @@ pub fn swap_in_database(profile_dir: &Path, verified_db: &Path) -> Result<(), Ap
     result
 }
 
-/// Fallible body of [`swap_in_database`]; records every current→safety
-/// rename in `moved_aside` so the caller can roll back on failure.
+/// Fallible body of [`swap_in_database`], which rolls back the renames recorded
+/// in `moved_aside`.
 fn move_aside_and_swap(
     profile_dir: &Path,
     verified_db: &Path,
     moved_aside: &mut Vec<(PathBuf, PathBuf)>,
 ) -> Result<(), AppError> {
-    for suffix in ["", "-wal", "-shm"] {
+    for suffix in ["", WAL_SUFFIX, SHM_SUFFIX] {
         let current = profile_dir.join(format!("{DB_ENTRY_NAME}{suffix}"));
-        let safety = profile_dir.join(format!("{DB_ENTRY_NAME}.pre-restore{suffix}"));
-        if safety.exists() {
-            fs::remove_file(&safety).map_err(|e| {
-                AppError::Backup(format!("could not clear previous safety copy: {e}"))
-            })?;
-        }
+        let safety = profile_dir.join(format!("{DB_ENTRY_NAME}{PRE_RESTORE_SUFFIX}{suffix}"));
+        remove_if_exists(&safety, "previous safety copy")?;
         if current.exists() {
-            fs::rename(&current, &safety).map_err(|e| {
-                AppError::Backup(format!("could not move current database aside: {e}"))
-            })?;
+            fs::rename(&current, &safety)
+                .map_err(|e| backup_err("could not move current database aside", e))?;
             moved_aside.push((safety, current));
         }
     }
     fs::rename(verified_db, profile_dir.join(DB_ENTRY_NAME))
-        .map_err(|e| AppError::Backup(format!("could not move restored database in place: {e}")))
+        .map_err(|e| backup_err("could not move restored database in place", e))
 }
 
-/// Read a single config value from a profile database that is not open yet.
-///
-/// Used by the restore check before the store exists. The connection is
-/// opened read-write (WAL recovery after an unclean shutdown may need write
-/// access) but only issues a `SELECT`. Any failure — missing file, missing
-/// table, missing key — reads as `None`: the caller treats the local side
-/// as having no comparable state.
+/// The connection is opened read-write (WAL recovery after an unclean shutdown
+/// may need write access). Any failure reads as
+/// `None`: the caller treats the local side as having no comparable state.
 #[must_use]
 pub fn read_local_config_value(db_path: &Path, key: &str) -> Option<String> {
     if !db_path.exists() {
@@ -228,13 +208,13 @@ pub fn read_local_config_value(db_path: &Path, key: &str) -> Option<String> {
     .ok()
 }
 
-/// Read the local database's `last_mutation` without opening the store.
-///
-/// Empty or unparsable values read as `None` (mirrors the config store's
+pub(crate) const KEY_LAST_MUTATION: &str = "last_mutation";
+
+/// Does not open the store. Empty or unparsable values read as `None` (mirrors the config store's
 /// empty-string-is-`None` convention).
 #[must_use]
 pub fn read_local_last_mutation(db_path: &Path) -> Option<DateTime<Utc>> {
-    let raw = read_local_config_value(db_path, "last_mutation")?;
+    let raw = read_local_config_value(db_path, KEY_LAST_MUTATION)?;
     DateTime::parse_from_rfc3339(&raw)
         .ok()
         .map(|dt| dt.with_timezone(&Utc))

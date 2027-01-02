@@ -4,7 +4,8 @@
 //! [`CommentStore`] tests: CRUD roundtrips, newest-first ordering, FK
 //! integrity (cascade delete with the task), and transaction-scoped access.
 
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
+use test_case::test_case;
 
 use super::make_test_task;
 use crate::db::sqlite::SqliteStore;
@@ -12,7 +13,21 @@ use crate::domain::models::Comment;
 use crate::error::AppError;
 use crate::traits::storage::{CommentStore, Store, TaskStore};
 
-/// Create a store with one persisted task; returns (store, task id).
+const COMMENT_FIXTURE_DAY: u32 = 13;
+const COMMENT_EDIT_DAY: u32 = 14;
+const COMMENT_FIXTURE_YEAR: i32 = 2026;
+const COMMENT_FIXTURE_MONTH: u32 = 7;
+const CREATED_HOUR: u32 = 10;
+const UPDATED_HOUR: u32 = 11;
+const EDITED_HOUR: u32 = 9;
+const EARLY_HOUR: u32 = 8;
+const LATE_HOUR: u32 = 12;
+
+fn test_instant(day: u32, hour: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(COMMENT_FIXTURE_YEAR, COMMENT_FIXTURE_MONTH, day, hour, 0, 0)
+        .unwrap()
+}
+
 fn store_with_task() -> (SqliteStore, String) {
     let store = SqliteStore::new_in_memory();
     let task = make_test_task(&store);
@@ -24,11 +39,9 @@ fn make_comment(task_id: &str, id: &str) -> Comment {
     Comment::test_default().with_id(id).with_task(task_id)
 }
 
-/// Seed one comment per `(id, hour)` pair (same day, `hour` as both the
-/// created/updated timestamp), then return the listed ids in order.
 fn seed_and_list_ids(store: &SqliteStore, task_id: &str, entries: &[(&str, u32)]) -> Vec<String> {
     for (id, hour) in entries {
-        let ts = Utc.with_ymd_and_hms(2026, 7, 13, *hour, 0, 0).unwrap();
+        let ts = test_instant(COMMENT_FIXTURE_DAY, *hour);
         store
             .create_comment(&make_comment(task_id, id).with_timestamps(ts, ts))
             .expect("create");
@@ -44,8 +57,8 @@ fn seed_and_list_ids(store: &SqliteStore, task_id: &str, entries: &[(&str, u32)]
 #[test]
 fn create_and_get_roundtrip() {
     let (store, task_id) = store_with_task();
-    let created = Utc.with_ymd_and_hms(2026, 7, 13, 10, 0, 0).unwrap();
-    let updated = Utc.with_ymd_and_hms(2026, 7, 13, 11, 0, 0).unwrap();
+    let created = test_instant(COMMENT_FIXTURE_DAY, CREATED_HOUR);
+    let updated = test_instant(COMMENT_FIXTURE_DAY, UPDATED_HOUR);
     let comment = make_comment(&task_id, "c-1")
         .with_author("User")
         .with_timestamps(created, updated);
@@ -71,7 +84,7 @@ fn update_writes_editable_fields_only() {
     let comment = make_comment(&task_id, "c-1");
     store.create_comment(&comment).expect("create");
 
-    let new_updated = Utc.with_ymd_and_hms(2026, 7, 14, 9, 0, 0).unwrap();
+    let new_updated = test_instant(COMMENT_EDIT_DAY, EDITED_HOUR);
     let mut edited = comment.clone();
     edited.content = "Edited content".to_owned();
     edited.updated_at = new_updated;
@@ -115,30 +128,13 @@ fn delete_missing_is_ok() {
     store.delete_comment("nope").expect("idempotent delete");
 }
 
-// ── Listing order (M12.4: newest first) ─────────────────────────────────
-
-#[test]
-fn list_returns_newest_first() {
+#[test_case(&[("c-old", EARLY_HOUR), ("c-new", LATE_HOUR), ("c-mid", CREATED_HOUR)], &["c-new", "c-mid", "c-old"] ; "newest first")]
+#[test_case(&[("c-a", CREATED_HOUR), ("c-b", CREATED_HOUR)], &["c-b", "c-a"] ; "ties by id descending")]
+#[test_case(&[], &[] ; "empty task")]
+fn list_orders_comments(entries: &[(&str, u32)], expected: &[&str]) {
     let (store, task_id) = store_with_task();
-    let ids = seed_and_list_ids(
-        &store,
-        &task_id,
-        &[("c-old", 8), ("c-new", 12), ("c-mid", 10)],
-    );
-    assert_eq!(ids, vec!["c-new", "c-mid", "c-old"]);
-}
-
-#[test]
-fn list_breaks_created_at_ties_by_id_descending() {
-    let (store, task_id) = store_with_task();
-    let ids = seed_and_list_ids(&store, &task_id, &[("c-a", 10), ("c-b", 10)]);
-    assert_eq!(ids, vec!["c-b", "c-a"]);
-}
-
-#[test]
-fn list_for_task_without_comments_is_empty() {
-    let (store, task_id) = store_with_task();
-    assert_eq!(store.list_comments_for_task(&task_id).expect("list"), []);
+    let ids = seed_and_list_ids(&store, &task_id, entries);
+    assert_eq!(ids, expected);
 }
 
 #[test]
@@ -162,8 +158,6 @@ fn list_excludes_other_tasks_comments() {
         .collect();
     assert_eq!(ids, vec!["c-mine"]);
 }
-
-// ── Foreign-key integrity (M12.8) ───────────────────────────────────────
 
 #[test]
 fn create_for_missing_task_fails() {

@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Legacy adoption (M13.4): the first launch of a profiles-aware build turns
-//! the pre-profiles database (and Google token) into the "Default" profile.
+//! the pre-profiles database (and Google token) into the
+//! [`DEFAULT_PROFILE_NAME`] profile.
 //!
 //! Crash-safety ordering:
-//! 1. **Copy** legacy files into the new profile directory (idempotent —
-//!    a retry overwrites partial copies).
+//! 1. **Copy** legacy files into the new profile directory. A retry creates a
+//!    new directory, so a partial copy of a crashed attempt stays behind.
 //! 2. **Write the registry** (atomic rename).
-//! 3. **Rename** the originals to `*.pre-profiles-backup` last.
+//! 3. **Rename** the originals with [`LEGACY_BACKUP_SUFFIX`] last.
 //!
 //! A crash before step 2 retries cleanly on the next start (the legacy files
 //! are still in place). A crash between 2 and 3 leaves the originals behind;
@@ -22,6 +23,7 @@ use chrono::{DateTime, Utc};
 
 use crate::error::AppError;
 use crate::profiles::registry::{self, ProfileEntry, ProfilesRegistry, REGISTRY_VERSION};
+use crate::profiles::service::profile_id_at;
 
 /// Suffix appended to pre-profiles files kept as manual-recovery backups.
 pub const LEGACY_BACKUP_SUFFIX: &str = ".pre-profiles-backup";
@@ -29,19 +31,25 @@ pub const LEGACY_BACKUP_SUFFIX: &str = ".pre-profiles-backup";
 /// Name seeded for the adopted (or fresh-install) first profile.
 pub const DEFAULT_PROFILE_NAME: &str = "Default";
 
-const DB_FILES: [&str; 3] = ["apreswork.db", "apreswork.db-wal", "apreswork.db-shm"];
-const TOKEN_FILE: &str = "google_auth.json";
+const DB_FILE: &str = "apreswork.db";
+const WAL_FILE: &str = "apreswork.db-wal";
+const SHM_FILE: &str = "apreswork.db-shm";
+const DB_FILES: [&str; 3] = [DB_FILE, WAL_FILE, SHM_FILE];
+pub(crate) const TOKEN_FILE: &str = "google_auth.json";
 
 /// Load the registry, adopting legacy data on first run.
 ///
 /// - Registry exists → load it and rename any leftover legacy files (a
 ///   previous run may have crashed between the registry write and the
 ///   renames).
-/// - No registry → create the "Default" profile; when a pre-profiles
-///   `apreswork.db` exists in `data_dir` it is copied into the profile
-///   directory together with the Google token from `config_dir` (the Google
+/// - No registry → create the [`DEFAULT_PROFILE_NAME`] profile. Each legacy
+///   file that exists is copied into the profile directory: the `DB_FILES`
+///   from `data_dir`, and the `TOKEN_FILE` from `config_dir` (the Google
 ///   Calendar integration shipped the token at the config-dir path before
-///   profiles existed).
+///   profiles existed). The originals are renamed with
+///   [`LEGACY_BACKUP_SUFFIX`] after the new registry is saved.
+///
+/// Returns the loaded or the created registry.
 ///
 /// # Errors
 ///
@@ -58,7 +66,7 @@ pub fn load_or_adopt(
     }
 
     let entry = ProfileEntry {
-        id: uuid::Uuid::now_v7().to_string(),
+        id: profile_id_at(now).to_string(),
         name: DEFAULT_PROFILE_NAME.to_owned(),
         created_at: now,
     };
@@ -85,20 +93,21 @@ fn legacy_paths(data_dir: &Path, config_dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-fn copy_legacy_files(
+/// Runs `op` on each legacy file that exists. A missing file is skipped.
+/// Gives `AppError::Internal` with `action` and the file path when `op` fails.
+fn for_each_legacy_file(
     data_dir: &Path,
     config_dir: &Path,
-    profile_dir: &Path,
+    action: &str,
+    op: impl Fn(&Path) -> std::io::Result<()>,
 ) -> Result<(), AppError> {
     for src in legacy_paths(data_dir, config_dir) {
         if !src.exists() {
             continue;
         }
-        // `src` always has a final component — it was built by join above.
-        let name = src.file_name().unwrap_or_default();
-        std::fs::copy(&src, profile_dir.join(name)).map_err(|e| {
+        op(&src).map_err(|e| {
             AppError::Internal(format!(
-                "failed to copy legacy file {} into profile: {e}",
+                "failed to {action} legacy file {}: {e}",
                 src.display()
             ))
         })?;
@@ -106,26 +115,34 @@ fn copy_legacy_files(
     Ok(())
 }
 
-/// Rename leftover pre-profiles files to `*.pre-profiles-backup`.
+/// Copies each existing legacy file into `profile_dir` and keeps the original.
+/// A missing legacy file is skipped.
+/// Gives `AppError::Internal` naming the file when a copy fails.
+fn copy_legacy_files(
+    data_dir: &Path,
+    config_dir: &Path,
+    profile_dir: &Path,
+) -> Result<(), AppError> {
+    for_each_legacy_file(data_dir, config_dir, "copy", |src| {
+        // `src` always has a final component — it was built by join above.
+        let name = src.file_name().unwrap_or_default();
+        std::fs::copy(src, profile_dir.join(name)).map(drop)
+    })
+}
+
+/// Renames leftover pre-profiles files with [`LEGACY_BACKUP_SUFFIX`].
 ///
 /// A pre-existing backup of the same name is overwritten — after adoption the
 /// canonical data lives in the profile directory, so the newest leftover is
 /// the one worth keeping.
+/// A missing legacy file is skipped.
+/// Gives `AppError::Internal` naming the file when a rename fails.
 fn rename_legacy_to_backup(data_dir: &Path, config_dir: &Path) -> Result<(), AppError> {
-    for src in legacy_paths(data_dir, config_dir) {
-        if !src.exists() {
-            continue;
-        }
+    for_each_legacy_file(data_dir, config_dir, "back up", |src| {
         let mut backup = src.as_os_str().to_os_string();
         backup.push(LEGACY_BACKUP_SUFFIX);
-        std::fs::rename(&src, &backup).map_err(|e| {
-            AppError::Internal(format!(
-                "failed to move legacy file {} aside: {e}",
-                src.display()
-            ))
-        })?;
-    }
-    Ok(())
+        std::fs::rename(src, &backup)
+    })
 }
 
 #[cfg(test)]
@@ -133,26 +150,35 @@ mod tests {
     use chrono::{TimeZone as _, Utc};
     use tempfile::{tempdir, TempDir};
 
-    use super::{load_or_adopt, DEFAULT_PROFILE_NAME, LEGACY_BACKUP_SUFFIX};
+    use super::{
+        load_or_adopt, DB_FILE, DEFAULT_PROFILE_NAME, LEGACY_BACKUP_SUFFIX, SHM_FILE, TOKEN_FILE,
+        WAL_FILE,
+    };
     use crate::profiles::registry::{self, ProfilesRegistry, REGISTRY_VERSION};
 
+    /// The fixed instant of the tests.
     fn now() -> chrono::DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 7, 12, 12, 0, 0).unwrap()
     }
 
+    /// A temporary data directory and a temporary config directory.
+    /// Panics when a directory cannot be created.
     fn dirs() -> (TempDir, TempDir) {
         (tempdir().expect("data dir"), tempdir().expect("config dir"))
     }
 
-    /// Run `load_or_adopt` and return the directory created for the first profile.
+    /// Runs [`load_or_adopt`] and returns the directory of the first profile.
+    /// Panics when `load_or_adopt` gives an error or a registry with no profile.
     fn adopted_profile_dir(data: &std::path::Path, config: &std::path::Path) -> std::path::PathBuf {
         let registry = load_or_adopt(data, config, now()).expect("adopt");
         registry::profile_dir(data, &registry.profiles[0].id)
     }
 
+    /// Writes the legacy database and its WAL file into `data_dir`.
+    /// Panics when a file cannot be written.
     fn write_legacy_db(data_dir: &std::path::Path) {
-        std::fs::write(data_dir.join("apreswork.db"), b"main-db-bytes").expect("db");
-        std::fs::write(data_dir.join("apreswork.db-wal"), b"wal-bytes").expect("wal");
+        std::fs::write(data_dir.join(DB_FILE), b"main-db-bytes").expect("db");
+        std::fs::write(data_dir.join(WAL_FILE), b"wal-bytes").expect("wal");
     }
 
     #[test]
@@ -178,26 +204,26 @@ mod tests {
     fn legacy_db_and_token_are_copied_and_originals_backed_up() {
         let (data, config) = dirs();
         write_legacy_db(data.path());
-        std::fs::write(config.path().join("google_auth.json"), b"token-bytes").expect("token");
+        std::fs::write(config.path().join(TOKEN_FILE), b"token-bytes").expect("token");
 
         let profile_dir = adopted_profile_dir(data.path(), config.path());
 
         assert_eq!(
-            std::fs::read(profile_dir.join("apreswork.db")).expect("db copy"),
+            std::fs::read(profile_dir.join(DB_FILE)).expect("db copy"),
             b"main-db-bytes"
         );
         assert_eq!(
-            std::fs::read(profile_dir.join("apreswork.db-wal")).expect("wal copy"),
+            std::fs::read(profile_dir.join(WAL_FILE)).expect("wal copy"),
             b"wal-bytes"
         );
         assert_eq!(
-            std::fs::read(profile_dir.join("google_auth.json")).expect("token copy"),
+            std::fs::read(profile_dir.join(TOKEN_FILE)).expect("token copy"),
             b"token-bytes"
         );
         for (dir, name) in [
-            (data.path(), "apreswork.db"),
-            (data.path(), "apreswork.db-wal"),
-            (config.path(), "google_auth.json"),
+            (data.path(), DB_FILE),
+            (data.path(), WAL_FILE),
+            (config.path(), TOKEN_FILE),
         ] {
             assert!(!dir.join(name).exists(), "{name} should be moved aside");
             assert!(
@@ -208,7 +234,7 @@ mod tests {
         // -shm never existed; no phantom backup.
         assert!(!data
             .path()
-            .join(format!("apreswork.db-shm{LEGACY_BACKUP_SUFFIX}"))
+            .join(format!("{SHM_FILE}{LEGACY_BACKUP_SUFFIX}"))
             .exists());
     }
 
@@ -228,17 +254,17 @@ mod tests {
         let registry = ProfilesRegistry {
             version: REGISTRY_VERSION,
             last_used: None,
-            profiles: vec![registry::test_support::entry("p1", "Default")],
+            profiles: vec![registry::test_support::entry("p1", DEFAULT_PROFILE_NAME)],
         };
         registry::save(data.path(), &registry).expect("save");
         write_legacy_db(data.path());
 
         let loaded = load_or_adopt(data.path(), config.path(), now()).expect("load");
         assert_eq!(loaded, registry, "no new profile may be invented");
-        assert!(!data.path().join("apreswork.db").exists());
+        assert!(!data.path().join(DB_FILE).exists());
         assert!(data
             .path()
-            .join(format!("apreswork.db{LEGACY_BACKUP_SUFFIX}"))
+            .join(format!("{DB_FILE}{LEGACY_BACKUP_SUFFIX}"))
             .exists());
     }
 
@@ -250,11 +276,11 @@ mod tests {
         // partial copy, no registry.
         let orphan = registry::profile_dir(data.path(), "orphan-id");
         std::fs::create_dir_all(&orphan).expect("orphan dir");
-        std::fs::write(orphan.join("apreswork.db"), b"partial").expect("partial copy");
+        std::fs::write(orphan.join(DB_FILE), b"partial").expect("partial copy");
 
         let profile_dir = adopted_profile_dir(data.path(), config.path());
         assert_eq!(
-            std::fs::read(profile_dir.join("apreswork.db")).expect("db copy"),
+            std::fs::read(profile_dir.join(DB_FILE)).expect("db copy"),
             b"main-db-bytes",
             "retry must adopt the real legacy DB"
         );

@@ -13,8 +13,34 @@ use crate::db::sqlite::{priority_from_i64, priority_to_i64, SqliteStore};
 use crate::domain::enums::{Priority, TaskStatus};
 use crate::domain::inputs::TaskFilter;
 use crate::domain::models::Task;
-use crate::test_support::fixture_base;
 use crate::traits::storage::{LabelStore, RecurringTemplateStore, Store, TaskStore};
+
+const TEST_YEAR: i32 = 2026;
+const EXPECTED_NO_TASKS: i64 = 0;
+const EXPECTED_ONE_TASK: i64 = 1;
+const EXPECTED_TWO_TASKS: i64 = 2;
+const EXPECTED_NO_ROWS: usize = 0;
+const EXPECTED_ONE_ROW: usize = 1;
+const EXPECTED_TWO_ROWS: usize = 2;
+const MIDNIGHT_HOUR: u32 = 0;
+const MIDNIGHT_MINUTE: u32 = 0;
+const MIDNIGHT_SECOND: u32 = 0;
+const EXPIRE_MONTH: u32 = 8;
+const EXPIRE_DAY: u32 = 1;
+const TEST_MONTH: u32 = 3;
+const START_DATE_DAY: u32 = 2;
+const CREATED_DAY: u32 = 3;
+const UPDATED_DAY: u32 = 4;
+const UPDATED_DURATION_MINUTES: i64 = 120;
+const UPDATED_LOGGED_MINUTES: i64 = 30;
+const UPDATED_MIN_CHUNK_MINUTES: i64 = 15;
+const PENDING_DURATION_MINUTES: i64 = 60;
+const PARTLY_LOGGED_MINUTES: i64 = PENDING_DURATION_MINUTES / 2;
+const PRIORITY_LOW_CODE: i64 = 0;
+const PRIORITY_MEDIUM_CODE: i64 = 1;
+const PRIORITY_HIGH_CODE: i64 = 2;
+const PRIORITY_CRITICAL_CODE: i64 = 3;
+const UNKNOWN_PRIORITY_CODE: i64 = 99;
 
 #[test]
 fn create_and_get_task_roundtrip() {
@@ -42,6 +68,38 @@ fn create_and_get_task_roundtrip() {
     assert_eq!(loaded.recurring_template_id, task.recurring_template_id);
     assert_eq!(loaded.expire_at, task.expire_at);
     assert_eq!(loaded.labels, [] as [String; 0]);
+}
+
+// Positional parameters of one type hold different values, so a wrong order fails the round trip.
+#[test]
+fn set_fields_round_trip_through_create_and_update() {
+    let store = SqliteStore::new_in_memory();
+    let template = make_test_template(&store);
+    store.create_template(&template).expect("create_template");
+    let mut task = make_test_task(&store);
+    task.duration_minutes = UPDATED_DURATION_MINUTES;
+    task.time_logged_minutes = UPDATED_LOGGED_MINUTES;
+    task.priority = Priority::High;
+    task.status = TaskStatus::Scheduled;
+    task.start_date = Some(utc_midnight(TEST_MONTH, START_DATE_DAY));
+    task.min_chunk_minutes = UPDATED_MIN_CHUNK_MINUTES;
+    task.no_split = true;
+    task.recurring_template_id = Some(template.id);
+    task.is_pinned = false;
+    task.labels = vec!["urgent".to_owned()];
+    task.created_at = utc_midnight(TEST_MONTH, CREATED_DAY);
+    task.updated_at = utc_midnight(TEST_MONTH, UPDATED_DAY);
+
+    store.create_task(&task).expect("create_task");
+    let created = store.get_task(&task.id).expect("get_task");
+    assert_eq!(created.as_ref(), Some(&task));
+
+    task.title = "Updated title".to_owned();
+    task.no_split = false;
+    task.is_pinned = true;
+    store.update_task(&task).expect("update_task");
+    let updated = store.get_task(&task.id).expect("get_task");
+    assert_eq!(updated.as_ref(), Some(&task));
 }
 
 #[test]
@@ -76,13 +134,13 @@ fn update_task_roundtrip() {
 
     task.title = "Updated title".to_owned();
     task.description = Some("Updated description".to_owned());
-    task.duration_minutes = 120;
-    task.time_logged_minutes = 30;
+    task.duration_minutes = UPDATED_DURATION_MINUTES;
+    task.time_logged_minutes = UPDATED_LOGGED_MINUTES;
     task.priority = Priority::High;
     task.status = TaskStatus::Scheduled;
     task.no_split = true;
-    task.min_chunk_minutes = 15;
-    task.expire_at = Some(Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap());
+    task.min_chunk_minutes = UPDATED_MIN_CHUNK_MINUTES;
+    task.expire_at = Some(utc_midnight(EXPIRE_MONTH, EXPIRE_DAY));
     store.update_task(&task).expect("update_task");
 
     let loaded = store
@@ -91,12 +149,12 @@ fn update_task_roundtrip() {
         .expect("task should exist");
     assert_eq!(loaded.title, "Updated title");
     assert_eq!(loaded.description, Some("Updated description".to_owned()));
-    assert_eq!(loaded.duration_minutes, 120);
-    assert_eq!(loaded.time_logged_minutes, 30);
+    assert_eq!(loaded.duration_minutes, UPDATED_DURATION_MINUTES);
+    assert_eq!(loaded.time_logged_minutes, UPDATED_LOGGED_MINUTES);
     assert_eq!(loaded.priority, Priority::High);
     assert_eq!(loaded.status, TaskStatus::Scheduled);
     assert!(loaded.no_split);
-    assert_eq!(loaded.min_chunk_minutes, 15);
+    assert_eq!(loaded.min_chunk_minutes, UPDATED_MIN_CHUNK_MINUTES);
     assert_eq!(loaded.expire_at, task.expire_at);
 }
 
@@ -129,7 +187,6 @@ fn delete_task_removes_task_and_labels() {
     let loaded = store.get_task(&task.id).expect("get_task");
     assert!(loaded.is_none());
 
-    // Verify labels were cascade-deleted.
     let conn = store.conn.lock().expect("lock");
     let label_count: i64 = conn
         .query_row(
@@ -151,37 +208,52 @@ fn list_tasks_empty_filter() {
 
     let filter = TaskFilter::default();
     let found = store.list_tasks(&filter).expect("list_tasks");
-    assert_eq!(found.len(), 2);
+    assert_eq!(found.len(), EXPECTED_TWO_ROWS);
 }
 
-#[test]
-fn list_tasks_filter_by_status() {
+#[test_case(TaskStatus::Backlog ; "backlog")]
+#[test_case(TaskStatus::Pending ; "pending")]
+#[test_case(TaskStatus::Scheduled ; "scheduled")]
+#[test_case(TaskStatus::Completed ; "completed")]
+#[test_case(TaskStatus::Cancelled ; "cancelled")]
+fn list_tasks_filter_by_status(status: TaskStatus) {
     let store = SqliteStore::new_in_memory();
-
-    let mut task_pending = make_test_task(&store);
-    task_pending.status = TaskStatus::Pending;
-    store.create_task(&task_pending).expect("create pending");
-
-    let mut task_completed = make_test_task(&store);
-    task_completed.status = TaskStatus::Completed;
-    store
-        .create_task(&task_completed)
-        .expect("create completed");
-
-    let mut task_backlog = make_test_task(&store);
-    task_backlog.status = TaskStatus::Backlog;
-    store.create_task(&task_backlog).expect("create backlog");
+    seed_tasks_with(
+        &store,
+        &[
+            ("backlog", TaskStatus::Backlog),
+            ("pending", TaskStatus::Pending),
+            ("scheduled", TaskStatus::Scheduled),
+            ("completed", TaskStatus::Completed),
+            ("cancelled", TaskStatus::Cancelled),
+        ],
+        |task, value| task.status = value,
+    );
 
     let filter = TaskFilter {
-        statuses: Some(vec![TaskStatus::Pending]),
+        statuses: Some(vec![status]),
         ..TaskFilter::default()
     };
-    let found = store.list_tasks(&filter).expect("list_tasks");
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].status, TaskStatus::Pending);
+    assert_single_title(&store, &filter, status_to_str(status));
 }
 
-/// Seed four tasks with known label sets for the match-all filter cases.
+/// Stores one task for each `(title, value)` row, with `apply` setting the value on the task.
+/// Panics when an insert fails.
+fn seed_tasks_with<T: Copy>(store: &SqliteStore, rows: &[(&str, T)], apply: fn(&mut Task, T)) {
+    for &(title, value) in rows {
+        let mut task = make_test_task(store);
+        task.title = title.to_owned();
+        apply(&mut task, value);
+        store.create_task(&task).expect("create task");
+    }
+}
+
+fn owned_labels(labels: &[&str]) -> Vec<String> {
+    labels.iter().map(|&l| l.to_owned()).collect()
+}
+
+/// Inserts four tasks into `store`, each with the labels in its tuple. The expected titles of
+/// every caller depend on this exact set. Panics when an insert fails.
 fn seed_labeled_tasks(store: &SqliteStore) {
     for (title, labels) in [
         ("both", &["work", "urgent"][..]),
@@ -191,13 +263,14 @@ fn seed_labeled_tasks(store: &SqliteStore) {
     ] {
         let mut task = make_test_task(store);
         task.title = title.to_owned();
-        task.labels = labels.iter().map(|&l| l.to_owned()).collect();
+        task.labels = owned_labels(labels);
         store.create_task(&task).expect("create labeled task");
     }
 }
 
-/// Seed the standard labeled tasks, run `filter`, and assert the sorted result
-/// titles equal `expected_titles`.
+/// Seeds a new in-memory store, then asserts that the sorted titles of the tasks matched by
+/// `filter` equal `expected_titles`. `expected_titles` must be sorted in ascending order. Panics
+/// when listing fails or when they differ.
 fn assert_filter_titles(filter: &TaskFilter, expected_titles: &[&str]) {
     let store = SqliteStore::new_in_memory();
     seed_labeled_tasks(&store);
@@ -211,38 +284,102 @@ fn assert_filter_titles(filter: &TaskFilter, expected_titles: &[&str]) {
     assert_eq!(titles, expected_titles);
 }
 
-/// Seed the standard labeled tasks, run `filter`, and assert exactly one match
-/// whose title is `expected_title`.
+/// Seeds a new in-memory store, then asserts that `filter` matches exactly one task with the
+/// title `expected_title`. Panics when listing fails, when the count is not one, or when the title
+/// differs.
 fn assert_filter_single_title(filter: &TaskFilter, expected_title: &str) {
     let store = SqliteStore::new_in_memory();
     seed_labeled_tasks(&store);
+    assert_single_title(&store, filter, expected_title);
+}
+
+/// Asserts that `filter` matches exactly one task in `store`, with the title `expected_title`.
+/// Panics when listing fails, when the count is not one, or when the title differs.
+fn assert_single_title(store: &SqliteStore, filter: &TaskFilter, expected_title: &str) {
     let found = store.list_tasks(filter).expect("list_tasks");
-    assert_eq!(found.len(), 1);
+    assert_eq!(found.len(), EXPECTED_ONE_ROW);
     assert_eq!(found[0].title, expected_title);
 }
 
-/// A single task carrying `task_labels` is returned when `filter` sets only
-/// empty-collection fields (which must behave like `None`).
-fn assert_unfiltered_single(task_labels: &[&str], filter: &TaskFilter) {
+/// Empty collection fields in the filter must behave like `None`. Creates one task with
+/// `task_labels` in a new in-memory store, then asserts that `filter` returns exactly one row.
+/// Panics when creating or listing fails, or when the count is not one.
+fn assert_filter_returns_single_task(task_labels: &[&str], filter: &TaskFilter) {
     let store = SqliteStore::new_in_memory();
     let mut task = make_test_task(&store);
-    task.labels = task_labels.iter().map(|&l| l.to_owned()).collect();
+    task.labels = owned_labels(task_labels);
     store.create_task(&task).expect("create_task");
     let found = store.list_tasks(filter).expect("list_tasks");
-    assert_eq!(found.len(), 1);
+    assert_eq!(found.len(), EXPECTED_ONE_ROW);
 }
 
-#[test_case(&["work"], &["both", "work-only"]; "single label matches every carrier")]
-#[test_case(&["work", "urgent"], &["both"]; "two labels require both")]
-#[test_case(&["work", "personal"], &[]; "labels never co-carried match nothing")]
-#[test_case(&["work", "work"], &["both", "work-only"]; "duplicate labels deduplicate")]
-#[test_case(&["missing"], &[]; "unknown label matches nothing")]
-fn list_tasks_filter_by_labels_matches_all(filter_labels: &[&str], expected_titles: &[&str]) {
-    let filter = TaskFilter {
-        labels: Some(filter_labels.iter().map(|&l| l.to_owned()).collect()),
-        ..TaskFilter::default()
-    };
-    assert_filter_titles(&filter, expected_titles);
+#[test_case(
+    &TaskFilter { labels: Some(owned_labels(&["work"])), ..TaskFilter::default() },
+    &["both", "work-only"];
+    "single label matches every carrier"
+)]
+#[test_case(
+    &TaskFilter { labels: Some(owned_labels(&["work", "urgent"])), ..TaskFilter::default() },
+    &["both"];
+    "two labels require both"
+)]
+#[test_case(
+    &TaskFilter { labels: Some(owned_labels(&["work", "personal"])), ..TaskFilter::default() },
+    &[];
+    "labels never co-carried match nothing"
+)]
+#[test_case(
+    &TaskFilter { labels: Some(owned_labels(&["work", "work"])), ..TaskFilter::default() },
+    &["both", "work-only"];
+    "duplicate labels deduplicate"
+)]
+#[test_case(
+    &TaskFilter { labels: Some(owned_labels(&["missing"])), ..TaskFilter::default() },
+    &[];
+    "unknown label matches nothing"
+)]
+#[test_case(
+    &TaskFilter { excluded_labels: Some(owned_labels(&["work"])), ..TaskFilter::default() },
+    &["personal-only", "unlabeled"];
+    "excluding a label removes every carrier"
+)]
+#[test_case(
+    &TaskFilter { excluded_labels: Some(owned_labels(&["work", "personal"])), ..TaskFilter::default() },
+    &["unlabeled"];
+    "excluding several labels removes any carrier"
+)]
+#[test_case(
+    &TaskFilter { excluded_labels: Some(owned_labels(&["urgent"])), ..TaskFilter::default() },
+    &["personal-only", "unlabeled", "work-only"];
+    "exclusion removes only actual carriers"
+)]
+#[test_case(
+    &TaskFilter { excluded_labels: Some(owned_labels(&["missing"])), ..TaskFilter::default() },
+    &["both", "personal-only", "unlabeled", "work-only"];
+    "unknown excluded label removes nothing"
+)]
+#[test_case(
+    &TaskFilter { unlabeled: Some(true), labels: Some(owned_labels(&[])), ..TaskFilter::default() },
+    &["unlabeled"];
+    "true keeps only tasks with no labels"
+)]
+#[test_case(
+    &TaskFilter { unlabeled: Some(false), labels: Some(owned_labels(&[])), ..TaskFilter::default() },
+    &["both", "personal-only", "work-only"];
+    "false keeps only labeled tasks"
+)]
+#[test_case(
+    &TaskFilter { unlabeled: Some(true), labels: Some(owned_labels(&["work"])), ..TaskFilter::default() },
+    &[];
+    "true with a label include matches nothing"
+)]
+#[test_case(
+    &TaskFilter { unlabeled: None, labels: Some(owned_labels(&[])), ..TaskFilter::default() },
+    &["both", "personal-only", "unlabeled", "work-only"];
+    "none leaves labels unconstrained"
+)]
+fn list_tasks_filter_by_label_fields(filter: &TaskFilter, expected_titles: &[&str]) {
+    assert_filter_titles(filter, expected_titles);
 }
 
 #[test]
@@ -257,7 +394,7 @@ fn list_tasks_filter_combines_statuses_and_labels() {
         let mut task = make_test_task(&store);
         task.title = title.to_owned();
         task.status = status;
-        task.labels = labels.iter().map(|&l| l.to_owned()).collect();
+        task.labels = owned_labels(labels);
         store.create_task(&task).expect("create task");
     }
 
@@ -266,68 +403,21 @@ fn list_tasks_filter_combines_statuses_and_labels() {
         labels: Some(vec!["work".to_owned()]),
         ..TaskFilter::default()
     };
-    let found = store.list_tasks(&filter).expect("list_tasks");
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].title, "scheduled-work");
+    assert_single_title(&store, &filter, "scheduled-work");
 }
 
-#[test_case(&["work"], &["personal-only", "unlabeled"]; "excluding a label removes every carrier")]
-#[test_case(&["work", "personal"], &["unlabeled"]; "excluding several labels removes any carrier")]
-#[test_case(&["urgent"], &["personal-only", "unlabeled", "work-only"]; "exclusion removes only actual carriers")]
-#[test_case(&["missing"], &["both", "personal-only", "unlabeled", "work-only"]; "unknown excluded label removes nothing")]
-fn list_tasks_filter_by_excluded_labels_matches_none(excluded: &[&str], expected_titles: &[&str]) {
-    let filter = TaskFilter {
-        excluded_labels: Some(excluded.iter().map(|&l| l.to_owned()).collect()),
-        ..TaskFilter::default()
-    };
-    assert_filter_titles(&filter, expected_titles);
-}
-
-#[test]
-fn list_tasks_filter_combines_labels_and_excluded_labels() {
-    // Include "work" carriers, then drop the ones also carrying "urgent".
-    let filter = TaskFilter {
-        labels: Some(vec!["work".to_owned()]),
-        excluded_labels: Some(vec!["urgent".to_owned()]),
-        ..TaskFilter::default()
-    };
-    assert_filter_single_title(&filter, "work-only");
-}
-
-#[test_case(true, &["unlabeled"]; "true keeps only tasks with no labels")]
-#[test_case(false, &["both", "personal-only", "work-only"]; "false keeps only labeled tasks")]
-fn list_tasks_filter_by_unlabeled(unlabeled: bool, expected_titles: &[&str]) {
-    let filter = TaskFilter {
-        unlabeled: Some(unlabeled),
-        ..TaskFilter::default()
-    };
-    assert_filter_titles(&filter, expected_titles);
-}
-
-#[test]
-fn list_tasks_filter_combines_unlabeled_with_excluded_labels() {
-    // Labeled tasks only, minus every "work" carrier.
-    let filter = TaskFilter {
-        unlabeled: Some(false),
-        excluded_labels: Some(vec!["work".to_owned()]),
-        ..TaskFilter::default()
-    };
-    assert_filter_single_title(&filter, "personal-only");
-}
-
-#[test]
-fn list_tasks_unlabeled_true_with_label_include_matches_nothing() {
-    let store = SqliteStore::new_in_memory();
-    seed_labeled_tasks(&store);
-
-    // An unlabeled task cannot carry "work": the AND combination is empty.
-    let filter = TaskFilter {
-        unlabeled: Some(true),
-        labels: Some(vec!["work".to_owned()]),
-        ..TaskFilter::default()
-    };
-    let found = store.list_tasks(&filter).expect("list_tasks");
-    assert_eq!(found, []);
+#[test_case(
+    &TaskFilter { labels: Some(vec!["work".to_owned()]), excluded_labels: Some(vec!["urgent".to_owned()]), ..TaskFilter::default() },
+    "work-only";
+    "include work then drop urgent carriers"
+)]
+#[test_case(
+    &TaskFilter { unlabeled: Some(false), excluded_labels: Some(vec!["work".to_owned()]), ..TaskFilter::default() },
+    "personal-only";
+    "labeled only minus work carriers"
+)]
+fn list_tasks_filter_combines_label_filters(filter: &TaskFilter, expected_title: &str) {
+    assert_filter_single_title(filter, expected_title);
 }
 
 #[test]
@@ -349,34 +439,36 @@ fn list_tasks_filter_by_search_text() {
     unrelated.description = None;
     store.create_task(&unrelated).expect("create unrelated");
 
-    // Search for "login" — should match login_title (title) and login_desc (description).
     let filter = TaskFilter {
         search_text: Some("login".to_owned()),
         ..TaskFilter::default()
     };
     let found = store.list_tasks(&filter).expect("list_tasks");
-    assert_eq!(found.len(), 2);
+    assert_eq!(found.len(), EXPECTED_TWO_ROWS);
 }
 
-#[test]
-fn list_tasks_filter_by_priority() {
+#[test_case(Priority::Low, "low" ; "low")]
+#[test_case(Priority::Medium, "medium" ; "medium")]
+#[test_case(Priority::High, "high" ; "high")]
+#[test_case(Priority::Critical, "critical" ; "critical")]
+fn list_tasks_filter_by_priority(priority: Priority, expected_title: &str) {
     let store = SqliteStore::new_in_memory();
-
-    let mut high_prio = make_test_task(&store);
-    high_prio.priority = Priority::High;
-    store.create_task(&high_prio).expect("create high");
-
-    let mut low_prio = make_test_task(&store);
-    low_prio.priority = Priority::Low;
-    store.create_task(&low_prio).expect("create low");
+    seed_tasks_with(
+        &store,
+        &[
+            ("low", Priority::Low),
+            ("medium", Priority::Medium),
+            ("high", Priority::High),
+            ("critical", Priority::Critical),
+        ],
+        |task, value| task.priority = value,
+    );
 
     let filter = TaskFilter {
-        priorities: Some(vec![Priority::High]),
+        priorities: Some(vec![priority]),
         ..TaskFilter::default()
     };
-    let found = store.list_tasks(&filter).expect("list_tasks");
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].priority, Priority::High);
+    assert_single_title(&store, &filter, expected_title);
 }
 
 #[test]
@@ -394,68 +486,46 @@ fn list_tasks_filter_by_multiple_priorities_matches_any() {
         ..TaskFilter::default()
     };
     let found = store.list_tasks(&filter).expect("list_tasks");
-    assert_eq!(found.len(), 2);
+    assert_eq!(found.len(), EXPECTED_TWO_ROWS);
     assert!(found.iter().all(|t| t.priority != Priority::Low));
-}
-
-#[test]
-fn list_tasks_empty_priorities_is_unconstrained() {
-    let store = SqliteStore::new_in_memory();
-
-    let mut task = make_test_task(&store);
-    task.priority = Priority::Low;
-    store.create_task(&task).expect("create task");
-
-    let filter = TaskFilter {
-        priorities: Some(vec![]),
-        ..TaskFilter::default()
-    };
-    let found = store.list_tasks(&filter).expect("list_tasks");
-    assert_eq!(found.len(), 1);
 }
 
 #[test]
 fn get_schedulable_tasks_filters_correctly() {
     let store = SqliteStore::new_in_memory();
 
-    // Pending with remaining time — schedulable.
     let mut task_pending = make_test_task(&store);
     task_pending.status = TaskStatus::Pending;
-    task_pending.duration_minutes = 60;
+    task_pending.duration_minutes = PENDING_DURATION_MINUTES;
     task_pending.time_logged_minutes = 0;
     store.create_task(&task_pending).expect("create pending");
 
-    // Scheduled with remaining time — schedulable.
     let mut task_scheduled = make_test_task(&store);
     task_scheduled.status = TaskStatus::Scheduled;
-    task_scheduled.duration_minutes = 60;
-    task_scheduled.time_logged_minutes = 30;
+    task_scheduled.duration_minutes = PENDING_DURATION_MINUTES;
+    task_scheduled.time_logged_minutes = PARTLY_LOGGED_MINUTES;
     store
         .create_task(&task_scheduled)
         .expect("create scheduled");
 
-    // Completed — not schedulable.
     let mut task_completed = make_test_task(&store);
     task_completed.status = TaskStatus::Completed;
     store
         .create_task(&task_completed)
         .expect("create completed");
 
-    // Pending but fully logged — not schedulable.
     let mut task_fully_logged = make_test_task(&store);
     task_fully_logged.status = TaskStatus::Pending;
-    task_fully_logged.duration_minutes = 60;
-    task_fully_logged.time_logged_minutes = 60;
+    task_fully_logged.duration_minutes = PENDING_DURATION_MINUTES;
+    task_fully_logged.time_logged_minutes = PENDING_DURATION_MINUTES;
     store
         .create_task(&task_fully_logged)
         .expect("create fully logged");
 
-    // Backlog — not schedulable.
     let mut task_backlog = make_test_task(&store);
     task_backlog.status = TaskStatus::Backlog;
     store.create_task(&task_backlog).expect("create backlog");
 
-    // Cancelled — not schedulable.
     let mut task_cancelled = make_test_task(&store);
     task_cancelled.status = TaskStatus::Cancelled;
     store
@@ -465,17 +535,34 @@ fn get_schedulable_tasks_filters_correctly() {
     let schedulable = store
         .get_schedulable_tasks()
         .expect("get_schedulable_tasks");
-    assert_eq!(schedulable.len(), 2);
+    assert_eq!(schedulable.len(), EXPECTED_TWO_ROWS);
 
     let ids: Vec<&str> = schedulable.iter().map(|t| t.id.as_str()).collect();
     assert!(ids.contains(&task_pending.id.as_str()));
     assert!(ids.contains(&task_scheduled.id.as_str()));
 }
 
-#[test_case(Priority::Low, 0 ; "low")]
-#[test_case(Priority::Medium, 1 ; "medium")]
-#[test_case(Priority::High, 2 ; "high")]
-#[test_case(Priority::Critical, 3 ; "critical")]
+#[test_case(PENDING_DURATION_MINUTES - 1, EXPECTED_ONE_ROW; "one minute left is schedulable")]
+#[test_case(PENDING_DURATION_MINUTES, EXPECTED_NO_ROWS; "fully logged is not schedulable")]
+#[test_case(PENDING_DURATION_MINUTES + 1, EXPECTED_NO_ROWS; "over-logged is not schedulable")]
+fn get_schedulable_tasks_time_left_boundary(time_logged_minutes: i64, expected_count: usize) {
+    let store = SqliteStore::new_in_memory();
+    let mut task = make_test_task(&store);
+    task.status = TaskStatus::Pending;
+    task.duration_minutes = PENDING_DURATION_MINUTES;
+    task.time_logged_minutes = time_logged_minutes;
+    store.create_task(&task).expect("create task");
+
+    let schedulable = store
+        .get_schedulable_tasks()
+        .expect("get_schedulable_tasks");
+    assert_eq!(schedulable.len(), expected_count);
+}
+
+#[test_case(Priority::Low, PRIORITY_LOW_CODE ; "low")]
+#[test_case(Priority::Medium, PRIORITY_MEDIUM_CODE ; "medium")]
+#[test_case(Priority::High, PRIORITY_HIGH_CODE ; "high")]
+#[test_case(Priority::Critical, PRIORITY_CRITICAL_CODE ; "critical")]
 fn priority_round_trips_all_variants(variant: Priority, expected_i64: i64) {
     assert_eq!(priority_to_i64(variant), expected_i64);
     assert_eq!(priority_from_i64(expected_i64).unwrap(), variant);
@@ -483,7 +570,7 @@ fn priority_round_trips_all_variants(variant: Priority, expected_i64: i64) {
 
 #[test]
 fn priority_from_i64_rejects_unknown() {
-    assert!(priority_from_i64(99).is_err());
+    assert!(priority_from_i64(UNKNOWN_PRIORITY_CODE).is_err());
 }
 
 #[test_case(TaskStatus::Backlog, "backlog" ; "backlog")]
@@ -501,12 +588,16 @@ fn status_from_str_rejects_unknown() {
     assert!(status_from_str("bogus").is_err());
 }
 
-#[test]
-fn create_and_get_task_without_deadline_or_start_date() {
+#[test_case(
+    |t: &mut Task| { t.start_date = None; t.deadline = None; },
+    |l: &Task| l.start_date.is_none() && l.deadline.is_none();
+    "start date and deadline"
+)]
+#[test_case(|t: &mut Task| t.expire_at = None, |l: &Task| l.expire_at.is_none(); "expire at")]
+fn optional_field_none_roundtrips(clear: fn(&mut Task), is_none: fn(&Task) -> bool) {
     let store = SqliteStore::new_in_memory();
     let mut task = make_test_task(&store);
-    task.start_date = None;
-    task.deadline = None;
+    clear(&mut task);
 
     store.create_task(&task).expect("create_task");
     let loaded = store
@@ -514,94 +605,137 @@ fn create_and_get_task_without_deadline_or_start_date() {
         .expect("get_task")
         .expect("task should exist");
 
-    assert!(loaded.start_date.is_none());
-    assert!(loaded.deadline.is_none());
+    assert!(is_none(&loaded));
 }
 
-#[test_case(Priority::Low; "low")]
-#[test_case(Priority::Medium; "medium")]
-#[test_case(Priority::High; "high")]
-#[test_case(Priority::Critical; "critical")]
-fn create_task_with_priority_roundtrip(priority: Priority) {
+#[test_case(|t: &mut Task| t.priority = Priority::Low; "priority low")]
+#[test_case(|t: &mut Task| t.priority = Priority::Medium; "priority medium")]
+#[test_case(|t: &mut Task| t.priority = Priority::High; "priority high")]
+#[test_case(|t: &mut Task| t.priority = Priority::Critical; "priority critical")]
+#[test_case(|t: &mut Task| t.status = TaskStatus::Backlog; "status backlog")]
+#[test_case(|t: &mut Task| t.status = TaskStatus::Pending; "status pending")]
+#[test_case(|t: &mut Task| t.status = TaskStatus::Scheduled; "status scheduled")]
+#[test_case(|t: &mut Task| t.status = TaskStatus::Completed; "status completed")]
+#[test_case(|t: &mut Task| t.status = TaskStatus::Cancelled; "status cancelled")]
+fn create_task_field_roundtrip(set: fn(&mut Task)) {
     let store = SqliteStore::new_in_memory();
     let mut task = make_test_task(&store);
-    task.priority = priority;
+    set(&mut task);
     store.create_task(&task).expect("create_task");
     let loaded = store
         .get_task(&task.id)
         .expect("get_task")
         .expect("task should exist");
-    assert_eq!(loaded.priority, priority);
+    assert_eq!(
+        (loaded.priority, loaded.status),
+        (task.priority, task.status)
+    );
 }
 
-#[test_case(TaskStatus::Backlog; "backlog")]
-#[test_case(TaskStatus::Pending; "pending")]
-#[test_case(TaskStatus::Scheduled; "scheduled")]
-#[test_case(TaskStatus::Completed; "completed")]
-#[test_case(TaskStatus::Cancelled; "cancelled")]
-fn create_task_with_status_roundtrip(status: TaskStatus) {
-    let store = SqliteStore::new_in_memory();
-    let mut task = make_test_task(&store);
-    task.status = status;
-    store.create_task(&task).expect("create_task");
-    let loaded = store
-        .get_task(&task.id)
-        .expect("get_task")
-        .expect("task should exist");
-    assert_eq!(loaded.status, status);
+const EARLY_DEADLINE_DAY: u32 = 10;
+const BEFORE_CUTOFF_DAY: u32 = 15;
+const MID_DEADLINE_DAY: u32 = 20;
+const AFTER_CUTOFF_DAY: u32 = 25;
+const LATE_DEADLINE_DAY: u32 = 30;
+
+/// UTC midnight on `month` and `day` of `TEST_YEAR`. Panics when the month and day are not a
+/// valid date.
+fn utc_midnight(month: u32, day: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(
+        TEST_YEAR,
+        month,
+        day,
+        MIDNIGHT_HOUR,
+        MIDNIGHT_MINUTE,
+        MIDNIGHT_SECOND,
+    )
+    .unwrap()
 }
 
-/// Create a [`Task`] with `deadline` set, persisted to the store.
-fn test_task_with_deadline(store: &SqliteStore, deadline: DateTime<Utc>) -> Task {
+fn deadline_on(day: u32) -> DateTime<Utc> {
+    utc_midnight(TEST_MONTH, day)
+}
+
+/// Stores one task with `deadline` set. Panics when the insert fails.
+fn test_task_with_deadline(store: &SqliteStore, deadline: DateTime<Utc>) {
     let mut task = make_test_task(store);
     task.deadline = Some(deadline);
     store.create_task(&task).expect("create task");
-    task
 }
 
-#[test]
-fn list_tasks_filter_by_deadline_range() {
+#[test_case(
+    &TaskFilter { deadline_before: Some(deadline_on(BEFORE_CUTOFF_DAY)), ..TaskFilter::default() },
+    EXPECTED_ONE_ROW;
+    "before is strict so a deadline equal to the cutoff is excluded"
+)]
+#[test_case(
+    &TaskFilter { deadline_before: Some(deadline_on(MID_DEADLINE_DAY)), ..TaskFilter::default() },
+    EXPECTED_TWO_ROWS;
+    "before a middle cutoff keeps the earlier deadlines"
+)]
+#[test_case(
+    &TaskFilter { deadline_after: Some(deadline_on(AFTER_CUTOFF_DAY)), ..TaskFilter::default() },
+    EXPECTED_ONE_ROW;
+    "after is strict so a deadline equal to the cutoff is excluded"
+)]
+#[test_case(
+    &TaskFilter { deadline_after: Some(deadline_on(MID_DEADLINE_DAY)), ..TaskFilter::default() },
+    EXPECTED_TWO_ROWS;
+    "after a middle cutoff keeps the later deadlines"
+)]
+#[test_case(
+    &TaskFilter { deadline_before: Some(deadline_on(BEFORE_CUTOFF_DAY - 1)), ..TaskFilter::default() },
+    EXPECTED_ONE_ROW;
+    "before one day under a deadline keeps the earlier one"
+)]
+#[test_case(
+    &TaskFilter { deadline_before: Some(deadline_on(BEFORE_CUTOFF_DAY + 1)), ..TaskFilter::default() },
+    EXPECTED_TWO_ROWS;
+    "before one day past a deadline keeps that deadline"
+)]
+#[test_case(
+    &TaskFilter { deadline_after: Some(deadline_on(AFTER_CUTOFF_DAY - 1)), ..TaskFilter::default() },
+    EXPECTED_TWO_ROWS;
+    "after one day under a deadline keeps that deadline"
+)]
+#[test_case(
+    &TaskFilter { deadline_after: Some(deadline_on(AFTER_CUTOFF_DAY + 1)), ..TaskFilter::default() },
+    EXPECTED_ONE_ROW;
+    "after one day past a deadline excludes it"
+)]
+fn list_tasks_filter_by_deadline_cutoff(filter: &TaskFilter, expected_count: usize) {
     let store = SqliteStore::new_in_memory();
-
-    let _early =
-        test_task_with_deadline(&store, Utc.with_ymd_and_hms(2026, 3, 10, 0, 0, 0).unwrap());
-    let _mid = test_task_with_deadline(&store, Utc.with_ymd_and_hms(2026, 3, 20, 0, 0, 0).unwrap());
-    let _late =
-        test_task_with_deadline(&store, Utc.with_ymd_and_hms(2026, 3, 30, 0, 0, 0).unwrap());
-
-    // deadline_before: only early (deadline < 2026-03-15)
-    let filter = TaskFilter {
-        deadline_before: Some(Utc.with_ymd_and_hms(2026, 3, 15, 0, 0, 0).unwrap()),
-        ..TaskFilter::default()
-    };
-    let found = store.list_tasks(&filter).expect("list before");
-    assert_eq!(found.len(), 1);
-
-    // deadline_after: only late (deadline > 2026-03-25)
-    let filter = TaskFilter {
-        deadline_after: Some(Utc.with_ymd_and_hms(2026, 3, 25, 0, 0, 0).unwrap()),
-        ..TaskFilter::default()
-    };
-    let found = store.list_tasks(&filter).expect("list after");
-    assert_eq!(found.len(), 1);
+    for day in [
+        EARLY_DEADLINE_DAY,
+        BEFORE_CUTOFF_DAY,
+        MID_DEADLINE_DAY,
+        AFTER_CUTOFF_DAY,
+        LATE_DEADLINE_DAY,
+    ] {
+        test_task_with_deadline(&store, deadline_on(day));
+    }
+    // A task without a deadline is neither before nor after any cutoff.
+    let mut undated = make_test_task(&store);
+    undated.deadline = None;
+    store.create_task(&undated).expect("create undated task");
+    let found = store.list_tasks(filter).expect("list_tasks");
+    assert_eq!(found.len(), expected_count);
 }
 
 #[test]
 fn list_tasks_filter_by_schedule_id() {
     let store = SqliteStore::new_in_memory();
     let task = make_test_task(&store);
-    let schedule_id = task.schedule_id.clone();
     store.create_task(&task).expect("create_task");
+    let schedule_id = task.schedule_id;
 
-    // Matches the task's schedule_id.
     let filter = TaskFilter {
         schedule_id: Some(schedule_id),
         ..TaskFilter::default()
     };
     let found = store.list_tasks(&filter).expect("list_tasks");
-    assert_eq!(found.len(), 1);
+    assert_eq!(found.len(), EXPECTED_ONE_ROW);
 
-    // Non-matching schedule_id returns nothing.
     let filter = TaskFilter {
         schedule_id: Some("nonexistent".to_owned()),
         ..TaskFilter::default()
@@ -615,27 +749,20 @@ fn list_tasks_filter_by_recurring_template_id() {
     let store = SqliteStore::new_in_memory();
     let mut task = make_test_task(&store);
 
-    // Insert a template first so the FK is valid.
-    let template_id = uuid::Uuid::now_v7().to_string();
-    let now = fixture_base().to_rfc3339();
-    {
-        let conn = store.conn.lock().expect("lock");
-        conn.execute(
-            "INSERT INTO recurring_templates (id, title, duration_minutes, priority, schedule_id, cadence_type, cadence_data, created_at, updated_at) \
-             VALUES (?1, 'T', 30, 1, ?2, 'weekly', '{}', ?3, ?4)",
-            rusqlite::params![template_id, task.schedule_id, now, now],
-        )
-        .expect("insert template");
-    }
-    task.recurring_template_id = Some(template_id.clone());
+    let template = make_test_template(&store);
+    store.create_template(&template).expect("create_template");
+    task.recurring_template_id = Some(template.id.clone());
     store.create_task(&task).expect("create_task");
+    let untemplated = make_test_task(&store);
+    store.create_task(&untemplated).expect("create_task");
 
     let filter = TaskFilter {
-        recurring_template_id: Some(template_id),
+        recurring_template_id: Some(template.id),
         ..TaskFilter::default()
     };
     let found = store.list_tasks(&filter).expect("list_tasks");
-    assert_eq!(found.len(), 1);
+    let found_ids: Vec<_> = found.iter().map(|t| &t.id).collect();
+    assert_eq!(found_ids, [&task.id]);
 }
 
 #[test_case(
@@ -653,26 +780,17 @@ fn list_tasks_filter_by_recurring_template_id() {
     &["work"];
     "empty excluded_labels is unconstrained"
 )]
-fn list_tasks_with_empty_collection_returns_all(filter: &TaskFilter, task_labels: &[&str]) {
-    assert_unfiltered_single(task_labels, filter);
+#[test_case(
+    &TaskFilter { priorities: Some(Vec::new()), ..TaskFilter::default() },
+    &[];
+    "empty priorities is unconstrained"
+)]
+fn list_tasks_with_empty_collection_is_unconstrained(filter: &TaskFilter, task_labels: &[&str]) {
+    assert_filter_returns_single_task(task_labels, filter);
 }
 
-#[test]
-fn task_expire_at_none_roundtrips() {
-    let store = SqliteStore::new_in_memory();
-    let mut task = make_test_task(&store);
-    task.expire_at = None;
-
-    store.create_task(&task).expect("create_task");
-    let loaded = store
-        .get_task(&task.id)
-        .expect("get_task")
-        .expect("task should exist");
-
-    assert!(loaded.expire_at.is_none());
-}
-
-/// Flatten [`crate::domain::inputs::LabelCount`]s into comparable tuples.
+/// Lists the labels of `store` as (label, task count) pairs, sorted by label. Panics when listing
+/// fails.
 fn label_pairs(store: &SqliteStore) -> Vec<(String, i64)> {
     store
         .list_labels()
@@ -700,7 +818,10 @@ fn list_labels_counts_tasks_and_sorts_by_label() {
 
     assert_eq!(
         label_pairs(&store),
-        vec![("agent".to_owned(), 2), ("deep".to_owned(), 1)]
+        vec![
+            ("agent".to_owned(), EXPECTED_TWO_TASKS),
+            ("deep".to_owned(), EXPECTED_ONE_TASK)
+        ]
     );
 }
 
@@ -709,15 +830,17 @@ fn list_labels_includes_template_only_labels_with_zero_count() {
     let store = SqliteStore::new_in_memory();
     create_labeled_task(&store, &["shared"]);
 
-    // "shared" also on a template must not inflate the task count;
-    // "template-only" must still appear, with a count of 0.
+    // A label on a template must not inflate the task count.
     let mut template = make_test_template(&store);
     template.labels = vec!["shared".to_owned(), "template-only".to_owned()];
     store.create_template(&template).expect("create template");
 
     assert_eq!(
         label_pairs(&store),
-        vec![("shared".to_owned(), 1), ("template-only".to_owned(), 0)]
+        vec![
+            ("shared".to_owned(), EXPECTED_ONE_TASK),
+            ("template-only".to_owned(), EXPECTED_NO_TASKS)
+        ]
     );
 }
 
@@ -731,9 +854,9 @@ fn list_labels_inside_transaction_sees_uncommitted_labels() {
         .with_tx(&mut |tx| {
             tx.create_task(&task)?;
             let labels = tx.list_labels()?;
-            assert_eq!(labels.len(), 1);
+            assert_eq!(labels.len(), EXPECTED_ONE_ROW);
             assert_eq!(labels[0].label, "tx-label");
-            assert_eq!(labels[0].task_count, 1);
+            assert_eq!(labels[0].task_count, EXPECTED_ONE_TASK);
             Ok(())
         })
         .expect("with_tx");
@@ -754,10 +877,10 @@ fn fetch_labels_for_tasks_single_task_multiple_labels() {
     task.labels = vec!["b-label".to_owned(), "a-label".to_owned()];
     store.create_task(&task).expect("create task");
 
-    let result = store.with_conn_for_test(|conn| {
+    let mut result = store.with_conn_for_test(|conn| {
         fetch_labels_for_tasks(conn, &[task.id.as_str()]).expect("fetch single task")
     });
-    let mut labels = result.get(&task.id).cloned().unwrap_or_default();
+    let mut labels = result.remove(&task.id).unwrap_or_default();
     labels.sort();
     assert_eq!(labels, vec!["a-label", "b-label"]);
 }
@@ -768,18 +891,12 @@ fn fetch_labels_for_tasks_multiple_tasks_no_cross_contamination() {
     let task_a = create_labeled_task(&store, &["foo"]);
     let task_b = create_labeled_task(&store, &["bar"]);
 
-    let result = store.with_conn_for_test(|conn| {
+    let mut result = store.with_conn_for_test(|conn| {
         fetch_labels_for_tasks(conn, &[task_a.id.as_str(), task_b.id.as_str()])
             .expect("fetch multiple tasks")
     });
-    assert_eq!(
-        result.get(&task_a.id).cloned().unwrap_or_default(),
-        vec!["foo"]
-    );
-    assert_eq!(
-        result.get(&task_b.id).cloned().unwrap_or_default(),
-        vec!["bar"]
-    );
+    assert_eq!(result.remove(&task_a.id).unwrap_or_default(), vec!["foo"]);
+    assert_eq!(result.remove(&task_b.id).unwrap_or_default(), vec!["bar"]);
 }
 
 #[test]
