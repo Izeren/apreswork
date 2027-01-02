@@ -21,6 +21,7 @@ use crate::domain::models::Task;
 use crate::error::AppError;
 use crate::traits::storage::{LabelStore, TaskStore};
 
+/// Stored text of `s`, the lowercase serde name that `status_from_str` reads back.
 pub(super) const fn status_to_str(s: TaskStatus) -> &'static str {
     match s {
         TaskStatus::Backlog => "backlog",
@@ -31,7 +32,8 @@ pub(super) const fn status_to_str(s: TaskStatus) -> &'static str {
     }
 }
 
-/// Convert a lowercase string back to a [`TaskStatus`], returning an error for unknown values.
+/// Parses the lowercase serde name of a status, as `status_to_str` writes it, into a `TaskStatus`.
+/// Text that is not a status name gives `AppError::Database`.
 pub(super) fn status_from_str(s: &str) -> Result<TaskStatus, AppError> {
     match s {
         "backlog" => Ok(TaskStatus::Backlog),
@@ -122,14 +124,11 @@ fn finalize_task(
     Ok(task)
 }
 
-/// Fetch labels for multiple tasks in a single query, returning a map from `task_id` to labels.
-///
-/// Tasks with no labels are absent from the returned map; callers use
-/// `.get(&id).cloned().unwrap_or_default()` to obtain an empty `Vec` for those tasks.
-/// An empty `task_ids` slice returns an empty map without hitting the database.
+/// Tasks with no labels are absent from the returned map.
 ///
 /// SQL injection safety: only the placeholder count is constructed via string formatting;
 /// actual `task_id` values are always bound through rusqlite's parameterized API.
+/// Propagates the SQL errors of the query.
 pub(super) fn fetch_labels_for_tasks(
     conn: &Connection,
     task_ids: &[&str],
@@ -162,8 +161,9 @@ pub(super) fn fetch_labels_for_tasks(
     Ok(map)
 }
 
-/// Bind a task's 17 columns (SELECT order: `?1`=id … `?17`=`is_pinned`) and run a
-/// prepared write. INSERT and UPDATE share the identical positional binding.
+/// Runs `stmt` with the fields of `task` as positional parameters, in the order of
+/// [`TASK_COLS`]. INSERT and UPDATE share this positional binding. A SQL error from the
+/// statement gives `Err`.
 fn execute_task_write(stmt: &mut rusqlite::Statement<'_>, task: &Task) -> Result<(), AppError> {
     stmt.execute(rusqlite::params![
         task.id,
@@ -187,8 +187,8 @@ fn execute_task_write(stmt: &mut rusqlite::Statement<'_>, task: &Task) -> Result
     Ok(())
 }
 
-/// Insert every label for `task` into `task_labels`. Callers updating an existing
-/// row clear `task_labels` first; on create the row is new so no delete is needed.
+/// Callers updating an existing row clear `task_labels` first.
+/// Propagates the SQL errors of the insert, such as a `task_id` with no row in `tasks`.
 fn insert_task_labels(conn: &Connection, task: &Task) -> Result<(), AppError> {
     let mut label_stmt =
         conn.prepare("INSERT INTO task_labels (task_id, label) VALUES (?1, ?2)")?;
@@ -198,9 +198,8 @@ fn insert_task_labels(conn: &Connection, task: &Task) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Run a prepared `SELECT {TASK_SELECT_COLS}` statement and collect fully
-/// finalized [`Task`]s, batch-fetching all labels in one query. Shared by every
-/// task read so the row → task → labels assembly lives in exactly one place.
+/// Reads the rows for `params` and gives each one as a `Task` with its labels. A task with no
+/// labels gets an empty list. A row or label that cannot be read or converted gives an error.
 fn collect_tasks(
     conn: &Connection,
     stmt: &mut rusqlite::Statement<'_>,
@@ -254,6 +253,8 @@ fn create_task(conn: &Connection, task: &Task) -> Result<(), AppError> {
     insert_task_labels(conn, task)
 }
 
+/// Returns the task with `id`, or `None` when no row has that id.
+/// Propagates SQL errors from the prepare, and the errors of `collect_tasks`.
 fn get_task(conn: &Connection, id: &str) -> Result<Option<Task>, AppError> {
     let sql = format!("SELECT {TASK_SELECT_COLS} FROM tasks WHERE id = ?1");
     let mut stmt = conn.prepare(&sql)?;
@@ -262,6 +263,9 @@ fn get_task(conn: &Connection, id: &str) -> Result<Option<Task>, AppError> {
         .next())
 }
 
+/// Writes `task`, then replaces its labels: deletes its `task_labels` rows and inserts
+/// `task.labels`. An `id` with no row updates no row, and `task.labels` that are not empty then give
+/// `Err` from the foreign key of `task_labels`. A SQL error from any write gives `Err`.
 fn update_task(conn: &Connection, task: &Task) -> Result<(), AppError> {
     let mut stmt = conn.prepare(
         "UPDATE tasks SET \
@@ -428,6 +432,9 @@ fn list_tasks(conn: &Connection, filter: &TaskFilter) -> Result<Vec<Task>, AppEr
     collect_tasks(conn, &mut stmt, param_refs.as_slice())
 }
 
+/// Returns the tasks that can still be scheduled: status Pending or Scheduled, with time logged
+/// below the duration.
+/// Propagates SQL errors from the prepare, and the errors of `collect_tasks`.
 fn get_schedulable_tasks(conn: &Connection) -> Result<Vec<Task>, AppError> {
     let sql = format!(
         "SELECT {TASK_SELECT_COLS} FROM tasks \
@@ -438,11 +445,11 @@ fn get_schedulable_tasks(conn: &Connection) -> Result<Vec<Task>, AppError> {
     collect_tasks(conn, &mut stmt, ())
 }
 
-/// List every distinct label with its task usage count, ordered by label.
-///
+/// Lists each label of a task or a template, sorted by label, with its task count.
 /// The union over `task_labels` and `template_labels` keeps template-only
 /// labels visible; the `LEFT JOIN` back onto `task_labels` keeps the count
 /// task-centric (`0` for template-only labels).
+/// Propagates SQL errors from the prepare, the query and the row collection.
 fn list_labels(conn: &Connection) -> Result<Vec<LabelCount>, AppError> {
     let mut stmt = conn.prepare(
         "SELECT all_labels.label, COUNT(task_labels.task_id) AS task_count \

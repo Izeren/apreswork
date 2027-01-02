@@ -3,13 +3,8 @@
 
 //! SQLite-backed implementation of all storage traits.
 //!
-//! [`SqliteStore`] wraps a `Mutex<Connection>` and serializes all access
-//! through it. Entity-specific mappers and query helpers live in the sibling
-//! modules ([`task`], [`chunk`], [`schedule`], [`template`], [`comment`],
-//! [`config_busy`], [`sync_state`]);
-//! each helper takes a plain `&Connection` so the same code path serves both
-//! the mutex-guarded [`SqliteStore`] methods and the transaction-scoped
-//! [`TxStore`] view handed to [`Store::with_tx`] closures.
+//! Each entity helper takes a plain `&Connection`, so the same code path serves
+//! [`SqliteStore`] and [`TxStore`].
 
 mod chunk;
 mod comment;
@@ -33,8 +28,7 @@ use crate::traits::storage::Store;
 
 /// SQLite-backed storage backend.
 ///
-/// All access is serialized through a [`Mutex`]. The connection is configured
-/// with WAL mode and foreign keys enabled at construction time.
+/// All access is serialized through a [`Mutex`].
 pub struct SqliteStore {
     conn: Mutex<Connection>,
 }
@@ -57,7 +51,7 @@ impl SqliteStore {
         })
     }
 
-    /// Create an in-memory store for testing.
+    /// Opens an in-memory store with foreign keys on and the migrations applied.
     ///
     /// # Panics
     ///
@@ -75,7 +69,8 @@ impl SqliteStore {
         }
     }
 
-    /// Lock the connection mutex, mapping poisoning to [`AppError::Internal`].
+    /// A poisoned mutex gives `AppError::Internal`.
+    /// The connection stays locked until the returned guard drops.
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, AppError> {
         self.conn
             .lock()
@@ -83,8 +78,7 @@ impl SqliteStore {
     }
 
     /// Execute `f` against the raw connection for test-only seeding and row
-    /// counting. Only available in `#[cfg(test)]` builds; never called from
-    /// production paths.
+    /// counting.
     ///
     /// # Panics
     ///
@@ -156,7 +150,8 @@ impl Store for TxStore<'_> {
 
 // ── Shared conversion helpers (used across entity modules) ──────────────
 
-/// Parse a required RFC 3339 datetime column, labelling errors with the field name.
+/// Parse a required RFC 3339 datetime column and convert it to UTC.
+/// Text that is not RFC 3339 gives `AppError::Database` that names `field`.
 fn parse_datetime(value: &str, field: &str) -> Result<DateTime<Utc>, AppError> {
     DateTime::parse_from_rfc3339(value)
         .map(|dt| dt.with_timezone(&Utc))
@@ -191,7 +186,7 @@ const fn priority_to_i64(p: Priority) -> i64 {
     }
 }
 
-/// Convert an integer back to a [`Priority`], returning an error for unknown values.
+/// Any code other than the four `PRIORITY_*_CODE` values gives `AppError::Database`.
 fn priority_from_i64(v: i64) -> Result<Priority, AppError> {
     match v {
         0 => Ok(Priority::Low),

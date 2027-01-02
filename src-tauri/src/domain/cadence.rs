@@ -5,12 +5,7 @@
 //!
 //! A cadence is the recurrence *rule*, independent of when a template starts;
 //! [`Cadence::occurrences`] expands it against a separate anchor (`start_date`),
-//! mirroring iCalendar's RRULE/DTSTART split. Each [`Window`] is a contiguous
-//! span of in-period days and yields exactly one occurrence per active period —
-//! a task schedulable anywhere between the window's first-day start and its
-//! last-day deadline. Weekly and monthly differ only in how a period is located
-//! and advanced ([`Period`]); window resolution and the anchor filter are
-//! uniform across both.
+//! mirroring iCalendar's RRULE/DTSTART split.
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use chrono_tz::Tz;
@@ -26,29 +21,24 @@ const DAYS_PER_WEEK: i64 = 7;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Occurrence {
     /// Earliest placement — 00:00 (local) of the window's first day, in UTC.
-    /// Clamped up to the anchor for a window that straddles it.
+    /// Clamped to the anchor; see [`Cadence::occurrences`].
     pub start: DateTime<Utc>,
-    /// Deadline — 23:59:59 (local) of the window's last day, in UTC.
+    /// Deadline — 23:59:59 (local) of the last day of the span, in UTC. For the
+    /// monthly span, see [`Cadence::occurrences`].
     pub deadline: DateTime<Utc>,
 }
 
 /// A contiguous range of in-period day offsets, inclusive and 0-indexed from the
-/// period's first day (Monday for weekly, the 1st for monthly). One window
-/// produces one instance per active period, schedulable across `start..=end`.
+/// period's first day (Monday for weekly, the 1st for monthly).
 ///
-/// A window has no standalone invariant; it is validated only as part of a
-/// [`Cadence`] (in range, sorted, non-overlapping — see [`Cadence::new`]).
+/// A window has no standalone invariant; see [`Cadence::new`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Window {
     pub start: u8,
     pub end: u8,
 }
 
-/// The base recurrence period — the only thing that varies between cadences.
-///
 /// Carries no data: it is the discriminant that locates and advances periods.
-/// Window resolution and the anchor filter are uniform across kinds (see
-/// [`Cadence::occurrences`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Period {
     Weekly,
@@ -56,7 +46,8 @@ pub enum Period {
 }
 
 impl Period {
-    /// Locates the base period containing this date.
+    /// First day of the period that contains `date`: the Monday of its week for weekly, the 1st
+    /// of its month for monthly.
     fn floor(self, date: NaiveDate) -> NaiveDate {
         match self {
             Period::Weekly => start_of_week(date),
@@ -64,7 +55,7 @@ impl Period {
         }
     }
 
-    /// Start of the next active period, `interval` base periods after `period_start`.
+    /// First day of the period that is `interval` periods after `period_start`.
     fn next(self, period_start: NaiveDate, interval: u8) -> NaiveDate {
         match self {
             Period::Weekly => period_start + Duration::days(DAYS_PER_WEEK * i64::from(interval)),
@@ -73,10 +64,6 @@ impl Period {
     }
 
     /// Largest valid in-period day offset (0-indexed from the period's first day).
-    ///
-    /// Weekly spans 7 days (`0..=6`). Monthly is capped at the 28th (`0..=27`) —
-    /// the last day every month is guaranteed to have — so an offset always
-    /// resolves to a real date with no clamping or month-skipping.
     fn max_offset(self) -> u8 {
         match self {
             Period::Weekly => 6,
@@ -85,12 +72,8 @@ impl Period {
     }
 }
 
-/// Recurrence cadence: a base [`Period`], an `interval` multiplier over it, and
-/// the in-period day [`Window`]s to schedule (one instance per window).
-///
-/// Windows are sorted by start and non-overlapping. Construction — and
-/// deserialization, via `RawCadence` — validates and canonicalizes them, so an
-/// invalid `Cadence` is unrepresentable.
+/// Each active period yields one occurrence per window. Validated by
+/// [`Cadence::new`], so an invalid `Cadence` is unrepresentable.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawCadence")]
 pub struct Cadence {
@@ -99,8 +82,7 @@ pub struct Cadence {
     windows: Vec<Window>,
 }
 
-/// Unvalidated mirror of [`Cadence`] for `serde` deserialization, routed through
-/// the validating [`Cadence::new`] so a deserialized cadence is always valid.
+/// Unvalidated `serde` mirror of [`Cadence`]; see the `try_from` attribute there.
 #[derive(Deserialize)]
 struct RawCadence {
     period: Period,
@@ -117,13 +99,13 @@ impl TryFrom<RawCadence> for Cadence {
 }
 
 impl Cadence {
-    /// Build a validated cadence. Windows are sorted by `(start, end)`.
+    /// Windows are sorted by `(start, end)`.
     ///
     /// # Errors
     ///
-    /// [`AppError::Validation`] if `interval == 0`, `windows` is empty, any
-    /// window has `start > end` or `end` past the period maximum (`6` weekly,
-    /// `27` monthly), or two windows overlap.
+    /// [`AppError::Validation`] if `interval == 0`, `windows` is empty, any window has `start >
+    /// end` or `end` past the period maximum (`6` weekly, `27` monthly), or two windows
+    /// overlap.
     pub fn new(period: Period, interval: u8, mut windows: Vec<Window>) -> Result<Self, AppError> {
         if interval == 0 {
             return Err(AppError::Validation(
@@ -170,7 +152,7 @@ impl Cadence {
         self.period
     }
 
-    /// The in-period day windows (ascending by start, non-overlapping).
+    /// See [`Cadence::new`].
     #[must_use]
     pub fn windows(&self) -> &[Window] {
         &self.windows
@@ -182,11 +164,9 @@ impl Cadence {
     /// `take_while`, `find`). It never yields a deadline before `start_date`; a
     /// window straddling the anchor has its `start` clamped up to it.
     ///
-    /// **Monthly extension**: each monthly window's schedulable span is widened to
-    /// the last guaranteed day of the period (offset 27 / the 28th), so a task
-    /// missed on its nominal day stays schedulable within the month rather than
-    /// disappearing. The extension stops at the next window's start minus one day
-    /// when multiple windows share the period, preventing overlap.
+    /// **Monthly extension**: each monthly window is widened to the day before the
+    /// next window starts, or to the 28th for the last window, so a task missed on
+    /// its nominal day stays schedulable within the month.
     pub fn occurrences(
         &self,
         start_date: DateTime<Utc>,
@@ -209,8 +189,6 @@ impl Cadence {
             let first = period_start + Duration::days(i64::from(window.start));
             let effective_end = match period {
                 Period::Monthly => {
-                    // Extend to fill the gap to the next window (or the period max),
-                    // so a missed occurrence stays visible within the month.
                     let ceiling = if idx < windows.len() {
                         windows[idx].start.saturating_sub(1)
                     } else {
@@ -239,15 +217,12 @@ impl Cadence {
         })
     }
 
-    /// Deadline to store on an instance when it is *reused* by the ‹D2› reconcile
-    /// path. The `stored` value is the deadline already on the instance in the DB
-    /// (may be a user override or a pre-widening cadence value); `occ_deadline` is
-    /// the freshly-generated occurrence's deadline.
+    /// Deadline to store when the instance is reused by the ‹D2› reconcile path.
+    /// The `stored` value can be a user override or a pre-widening cadence value.
     ///
-    /// Monthly always takes the occurrence's deadline: the widened span (up to the
-    /// 28th) is authoritative and must overwrite any pre-widening stored value.
-    /// Weekly preserves a user override (stored via `crud::update_task`, bounded by
-    /// `expire_at`) or falls back to the occurrence's deadline if absent.
+    /// Monthly: the widened span must overwrite any pre-widening stored value.
+    /// Weekly preserves a user override (stored via `crud::update_task`, bounded
+    /// by `expire_at`).
     #[must_use]
     pub(crate) fn deadline_for_reuse(
         &self,
@@ -260,13 +235,11 @@ impl Cadence {
         }
     }
 
-    /// Expiry timestamp for an occurrence from this cadence, given the start of
-    /// the next occurrence.
+    /// Expiry timestamp for an occurrence from this cadence, given the start of the next
+    /// occurrence. Gives `None` for a weekly cadence when `next_start` is `None`.
     ///
-    /// Monthly: the instance expires at the end of its own schedulable span (its
-    /// deadline), cancelling it promptly at month-end rather than letting it linger
-    /// into the following period. Weekly: expires at the end of the next
-    /// occurrence's first day, capping the overdue overlap at one day (M4.5).
+    /// Monthly: expire at the occurrence deadline, so the instance does not linger into the
+    /// following period. Weekly: the cap keeps the overdue overlap at one day (M4.5).
     #[must_use]
     pub(crate) fn expiry_for_occurrence(
         &self,
@@ -284,12 +257,12 @@ impl Cadence {
 
 #[cfg(test)]
 impl Cadence {
-    /// Weekly cadence with every-week interval and one singleton window per day (test ctor).
     pub(crate) fn weekly(days: Vec<chrono::Weekday>) -> Self {
         Self::weekly_every(1, days)
     }
 
-    /// Test ctor: weekly, every `interval` weeks, one singleton window per day.
+    /// Weekly cadence with one singleton window per weekday in `days`. Panics if `new` rejects
+    /// the windows, for example when `interval` is 0 or a weekday repeats.
     pub(crate) fn weekly_every(interval: u8, days: Vec<chrono::Weekday>) -> Self {
         let windows = days
             .into_iter()
@@ -301,12 +274,13 @@ impl Cadence {
         Self::new(Period::Weekly, interval, windows).expect("valid weekly test cadence")
     }
 
-    /// Test ctor: monthly, every month, on `day_of_month` (1-based, singleton window).
     pub(crate) fn monthly(day_of_month: u8) -> Self {
         Self::monthly_every(1, day_of_month)
     }
 
-    /// Test ctor: monthly, every `interval` months, on `day_of_month` (1-based).
+    /// Monthly cadence with one singleton window on `day_of_month`, repeated every `interval`
+    /// months. `day_of_month` is 1-based. Panics when `day_of_month` is 0 or greater than
+    /// `MONTHLY_MAX_OFFSET + 1`, or when `interval` is 0.
     pub(crate) fn monthly_every(interval: u8, day_of_month: u8) -> Self {
         let o = day_of_month - 1;
         Self::new(Period::Monthly, interval, vec![Window { start: o, end: o }])
@@ -329,7 +303,6 @@ mod tests {
     }
 
     /// Deadline dates of the first `n` occurrences anchored at `start`, in UTC.
-    /// For singleton windows the deadline date equals the occurrence day.
     fn first_dates(cadence: &Cadence, start: DateTime<Utc>, n: usize) -> Vec<NaiveDate> {
         cadence
             .occurrences(start, chrono_tz::UTC)
@@ -346,8 +319,8 @@ mod tests {
         Occurrence { start, deadline }
     }
 
-    /// An occurrence deadline `hh:mm:59` UTC — deadlines land on the last second
-    /// of the window's final local day.
+    /// An occurrence deadline at `hh:mm:59` UTC. The caller passes the UTC hour and
+    /// minute of the local end of day.
     fn deadline_utc(year: i32, month: u32, day: u32, hour: u32, min: u32) -> DateTime<Utc> {
         utc(year, month, day, hour, min) + Duration::seconds(59)
     }
@@ -406,9 +379,7 @@ mod tests {
         assert_eq!(cadence, back);
     }
 
-    // Deserialization is routed through `Cadence::new` via `RawCadence`, so a
-    // structurally well-formed JSON payload that violates a cadence invariant must
-    // fail to deserialize. The exhaustive rule matrix lives in `new_rejects_invalid`;
+    // The exhaustive rule matrix lives in `new_rejects_invalid`;
     // these cases only prove the `#[serde(try_from)]` wiring surfaces each class of
     // validation error (one per validation stage) rather than silently bypassing it.
     #[test_case(r#"{"period":"Weekly","interval":0,"windows":[{"start":0,"end":0}]}"# ; "zero interval")]
@@ -420,9 +391,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    // A cadence expands to a sequence of dates; for singleton windows the deadline
-    // date is the occurrence day. One table over (cadence, anchor) → deadline
-    // dates. Datetime/timezone/clamping precision lives in the table below.
+    // Datetime, timezone and clamping precision live in occurrence_start_and_deadline below.
     #[test_case(
         Cadence::weekly(vec![Weekday::Mon, Weekday::Fri]),
         utc(2026, 3, 2, 0, 0),
@@ -486,10 +455,6 @@ mod tests {
         assert_eq!(first_dates(&cadence, anchor, expected.len()), expected);
     }
 
-    // Per occurrence: `start` = 00:00 of the window's first local day (clamped up
-    // to the anchor), `deadline` = 23:59:59 of its last local day — both in UTC.
-    // Covers multi-day windows, multiple windows per period, the timezone offset,
-    // and anchor clamping.
     #[test_case(
         Cadence::weekly(vec![Weekday::Mon]),
         utc(2026, 1, 1, 0, 0),

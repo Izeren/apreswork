@@ -4,9 +4,9 @@
 //! Real in-memory [`SqliteStore`] construction plus associated test-fixture
 //! helpers used by service- and command-layer tests.
 //!
-//! [`test_store`] opens a fresh `:memory:` database with migrations already
-//! applied, so the default schedule and config row exist and foreign keys are
-//! enforced — every query behaves like production.
+//! [`test_store`] opens a fresh `:memory:` database with migrations applied,
+//! so the default schedule and config row exist and foreign keys are
+//! enforced.
 
 use std::sync::Arc;
 
@@ -47,10 +47,6 @@ pub(crate) fn default_config() -> AppConfig {
     }
 }
 
-/// Build the standard `(scheduler, trigger)` triple on top of `store`.
-///
-/// Shared by `backup_commands` and `state` test fixtures to avoid repeating
-/// the same three-line composition chain.
 #[must_use]
 pub(crate) fn make_scheduler_stack(
     store: Arc<SqliteStore>,

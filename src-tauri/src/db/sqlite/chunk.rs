@@ -20,6 +20,8 @@ use crate::domain::models::Chunk;
 use crate::error::AppError;
 use crate::traits::storage::ChunkStore;
 
+/// Text stored in the `status` column for each status. Must stay in sync with
+/// `chunk_status_from_str`.
 pub(super) const fn chunk_status_to_str(s: ChunkStatus) -> &'static str {
     match s {
         ChunkStatus::Scheduled => "scheduled",
@@ -27,6 +29,8 @@ pub(super) const fn chunk_status_to_str(s: ChunkStatus) -> &'static str {
     }
 }
 
+/// Reads the text stored in the `status` column. Gives `AppError::Database` for any text other
+/// than `scheduled` or `completed`. Must stay in sync with `chunk_status_to_str`.
 pub(super) fn chunk_status_from_str(s: &str) -> Result<ChunkStatus, AppError> {
     match s {
         "scheduled" => Ok(ChunkStatus::Scheduled),
@@ -40,8 +44,8 @@ const CHUNK_SELECT_COLS: &str = "id, task_id, start_time, end_time, status, is_f
 
 /// Build a [`Chunk`] from a row of the `chunks` table (11 columns in SELECT order).
 ///
-/// Fields requiring conversion (status, datetimes) use placeholders; the caller
-/// must apply [`finalize_chunk`] after exiting the rusqlite closure.
+/// Placeholders are filled by [`finalize_chunk`]; see [`RawChunkFields`].
+/// Gives `rusqlite::Error` when a column is missing or a value has another type.
 fn row_to_chunk(row: &rusqlite::Row<'_>) -> Result<Chunk, rusqlite::Error> {
     Ok(Chunk {
         id: row.get(0)?,
@@ -60,10 +64,13 @@ fn row_to_chunk(row: &rusqlite::Row<'_>) -> Result<Chunk, rusqlite::Error> {
 
 /// Raw DB column values for chunk fields that need conversion outside the rusqlite closure.
 ///
+/// [`row_to_chunk`] holds placeholders for them until [`finalize_chunk`] runs.
+///
 /// Fields: (`start_time`, `end_time`, status, `completed_at`, `created_at`, `updated_at`)
 type RawChunkFields = (String, String, String, Option<String>, String, String);
 
-/// Read raw string columns that need conversion outside the rusqlite closure.
+/// Reads the six raw columns that `finalize_raw` converts later, by column name.
+/// Gives `rusqlite::Error` when a column is missing or a value has another type.
 fn row_to_raw_chunk_fields(row: &rusqlite::Row<'_>) -> Result<RawChunkFields, rusqlite::Error> {
     Ok((
         row.get(2)?,  // start_time
@@ -79,6 +86,10 @@ fn parse_opt_dt(s: Option<&str>) -> Result<Option<DateTime<Utc>>, AppError> {
     Ok(s.map(parse_optional_datetime).transpose()?.flatten())
 }
 
+/// Parses the raw column text into the placeholder fields of `chunk`. Each datetime text must be
+/// RFC 3339, except that `completed_at_str` also accepts `NO_DATETIME`. Gives `AppError` when a
+/// datetime or the status text is invalid. An absent `completed_at_str` or a `NO_DATETIME` text
+/// gives `completed_at` of `None`.
 fn finalize_chunk(
     mut chunk: Chunk,
     start_time_str: &str,
@@ -120,8 +131,9 @@ fn collect_chunks(
     Ok(result)
 }
 
-/// Bind a chunk's 11 columns (SELECT order: `?1`=id … `?11`=`updated_at`) and run
-/// a prepared write. INSERT and UPDATE share the identical positional binding.
+/// Bind a chunk's columns by name and run a prepared write. INSERT and UPDATE share this
+/// binding. The bind names must match the column names of `CHUNK_SELECT_COLS`. Gives `AppError`
+/// when the statement fails to run.
 fn execute_chunk_write(stmt: &mut rusqlite::Statement<'_>, chunk: &Chunk) -> Result<(), AppError> {
     stmt.execute(rusqlite::params![
         chunk.id,
@@ -139,9 +151,8 @@ fn execute_chunk_write(stmt: &mut rusqlite::Statement<'_>, chunk: &Chunk) -> Res
     Ok(())
 }
 
-/// Run a `SELECT {CHUNK_SELECT_COLS} FROM chunks {tail}` query and finalize the
-/// rows. `tail` is a static `WHERE`/order clause; `params` supplies its binds. The
-/// row → chunk assembly is shared with every reader via [`collect_chunks`].
+/// `tail` is a static WHERE/order clause; `params` supplies its binds. Gives the chunks that
+/// match in row order. Gives `AppError` when the query fails or a stored value is invalid.
 fn query_chunks(
     conn: &Connection,
     tail: &str,
@@ -173,6 +184,9 @@ fn get_chunk(conn: &Connection, id: &str) -> Result<Option<Chunk>, AppError> {
         .next())
 }
 
+/// Overwrites the row whose id is `chunk.id`. An id that is not stored updates no row and gives
+/// `Ok(())`. Gives `AppError` when the update breaks a constraint, such as a `task_id` with no
+/// task.
 fn update_chunk(conn: &Connection, chunk: &Chunk) -> Result<(), AppError> {
     let mut stmt = conn.prepare(
         "UPDATE chunks SET \
@@ -214,6 +228,9 @@ type RawAgendaRow = (
     Option<String>,
 );
 
+/// Builds an `AgendaItem` from one joined row and the labels of its task. A task with no entry
+/// in `labels_map` gets no labels. Gives `AppError` when the chunk, the priority number or the
+/// deadline text is invalid.
 fn assemble_agenda_item(
     raw: RawAgendaRow,
     labels_map: &HashMap<String, Vec<String>>,
@@ -248,6 +265,9 @@ fn assemble_agenda_item(
     })
 }
 
+/// Agenda items for the chunks that overlap the range, each with its task fields and labels.
+/// Chunks whose task is missing are left out. Gives `AppError` when a query or a stored value
+/// is invalid.
 fn get_agenda_in_range(
     conn: &Connection,
     start: DateTime<Utc>,
@@ -282,7 +302,6 @@ fn get_agenda_in_range(
         raw_rows.push(row?);
     }
 
-    // One batch query for all distinct task_ids seen in this range.
     let mut unique_task_ids: Vec<&str> =
         raw_rows.iter().map(|(c, ..)| c.task_id.as_str()).collect();
     unique_task_ids.sort_unstable();
@@ -320,6 +339,8 @@ fn get_fixed_scheduled_chunks(conn: &Connection) -> Result<Vec<Chunk>, AppError>
     )
 }
 
+/// Scheduled chunks whose `end_time` is before `cutoff`. A chunk that ends exactly at `cutoff`
+/// is not returned.
 fn get_past_due_scheduled_chunks(
     conn: &Connection,
     cutoff: DateTime<Utc>,
@@ -334,10 +355,10 @@ fn get_past_due_scheduled_chunks(
     )
 }
 
-/// Private sealed trait: provides a `&Connection` for one call.
-/// Implemented by `SqliteStore` (acquires via mutex) and `TxStore` (borrows field).
 /// The blanket `impl ChunkStore for C: WithConn` below removes all method duplication.
 trait WithConn {
+    /// Runs `f` with the connection. `SqliteStore` holds its mutex while `f` runs and gives
+    /// `AppError` without running `f` when the lock fails.
     fn with_conn<F, R>(&self, f: F) -> Result<R, AppError>
     where
         F: FnOnce(&Connection) -> Result<R, AppError>;

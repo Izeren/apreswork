@@ -144,7 +144,6 @@ fn create_for_missing_task_returns_not_found() {
     );
 }
 
-/// Seed a comment through the service and return it.
 fn seeded_comment(store: &SqliteStore, task_id: &str, author: &str) -> Comment {
     create_comment(
         store,

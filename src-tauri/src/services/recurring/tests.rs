@@ -54,6 +54,7 @@ fn create_template_truncates_anchor(tz: &str, anchor: DateTime<Utc>) -> DateTime
     None, None, None, Some("custom-schedule".to_owned())
     ; "explicit schedule_id"
 )]
+// test_case passes arguments by value.
 #[allow(clippy::needless_pass_by_value)]
 fn create_template_persists_fields_and_applies_defaults(
     title: &str,
@@ -65,8 +66,6 @@ fn create_template_persists_fields_and_applies_defaults(
     schedule_id: Option<String>,
 ) {
     let store = test_store_with_config(default_config());
-    // Seed any explicit schedule with a 120-min window so capacity validation
-    // passes (all test durations in this table are ≤ 120 min).
     if let Some(id) = &schedule_id {
         store
             .create_schedule(&schedule_with_window(id, 120))
@@ -88,7 +87,6 @@ fn create_template_persists_fields_and_applies_defaults(
     assert_eq!(template.title, title);
     assert_eq!(template.duration_minutes, duration);
     assert_eq!(template.cadence, cadence);
-    // Optional fields: the explicit value when given, else the default.
     assert_eq!(template.priority, priority.unwrap_or(Priority::Medium));
     assert_eq!(template.labels, labels.unwrap_or_default());
     assert_eq!(
@@ -97,7 +95,6 @@ fn create_template_persists_fields_and_applies_defaults(
     );
     assert!(template.is_active);
     if let Some(anchor) = start_date {
-        // An explicit anchor is stored as given (already at local midnight).
         assert_eq!(template.start_date, anchor);
     } else {
         // Default anchor = injected now floored to local midnight (UTC = same value).
@@ -120,7 +117,6 @@ fn create_template_zero_duration_rejected() {
 #[test]
 fn create_template_rejects_duration_exceeding_largest_window() {
     let store = test_store_with_config(default_config());
-    // Schedule with 50-min window; template duration=60 → 60 > 50 → fail
     store
         .create_schedule(&schedule_with_window("tiny-sched-tmpl", 50))
         .expect("seed schedule");
@@ -203,13 +199,8 @@ fn update_template_zero_duration_rejected() {
     ));
 }
 
-// Each case sets one or more fields; `patch` applies the same change to a
-// clone of the seeded template to build the expected result. Comparing the
-// whole struct (minus the always-bumped `updated_at`) proves both that the
-// patched field(s) took effect *and* that every other field stayed
-// untouched — patch independence — and that the patch bumps `updated_at`.
-// The last case patches several fields at once to catch any cross-field
-// interference.
+// Comparing the whole struct (minus the always-bumped `updated_at`) proves
+// patch independence.
 #[test_case(
     UpdateTemplateInput { title: Some("New title".to_owned()), ..UpdateTemplateInput::default() },
     (|t: &mut RecurringTemplate| t.title = "New title".to_owned()) as fn(&mut RecurringTemplate)
@@ -275,10 +266,10 @@ fn update_template_zero_duration_rejected() {
     }) as fn(&mut RecurringTemplate)
     ; "multiple fields at once"
 )]
+// test_case passes arguments by value.
 #[allow(clippy::needless_pass_by_value)]
 fn update_template_patches_field(input: UpdateTemplateInput, patch: fn(&mut RecurringTemplate)) {
     let store = test_store_with_config(default_config());
-    // Seed the FK target for the schedule_id case.
     // Needs a window ≥ template duration (60 min default) to pass capacity check.
     store
         .create_schedule(&Schedule {
@@ -337,11 +328,9 @@ fn update_template_sets_last_mutation() {
 #[test]
 fn update_template_rejects_schedule_reassignment_to_smaller_schedule() {
     let store = test_store_with_config(default_config());
-    // Big schedule (template currently fits: duration=60 ≤ 120)
     store
         .create_schedule(&schedule_with_window("big-sched-tmpl", 120))
         .expect("seed big schedule");
-    // Small schedule (duration=60 won't fit: 60 > 50)
     store
         .create_schedule(&schedule_with_window("small-sched-tmpl", 50))
         .expect("seed small schedule");
@@ -390,13 +379,10 @@ fn update_template_accepts_cadence_change_when_duration_still_fits() {
 #[test]
 fn update_template_rejects_reactivation_when_oversized() {
     let store = test_store_with_config(default_config());
-    // Seed a schedule with a 50-min window
     store
         .create_schedule(&schedule_with_window("tight-sched", 50))
         .expect("seed schedule");
-    // Seed an inactive template with duration=60 on the tight schedule.
-    // Must bypass service capacity check (duration=60 > 50 would be rejected
-    // by create_template), so we seed directly at store level.
+    // Must bypass the service capacity check, so seed directly at store level.
     let tmpl = RecurringTemplate {
         id: "tmpl-inactive".to_owned(),
         duration_minutes: 60,
@@ -408,7 +394,6 @@ fn update_template_rejects_reactivation_when_oversized() {
         .create_template(&tmpl)
         .expect("seed inactive template");
 
-    // Attempt reactivation → capacity re-check fires: 60 > 50 → fail
     let input = UpdateTemplateInput {
         is_active: Some(true),
         ..UpdateTemplateInput::default()
@@ -464,8 +449,6 @@ fn delete_template_not_found() {
     ));
 }
 
-// Open instances (and their chunks) are deleted; closed instances are
-// delinked (template_id cleared) with their chunks preserved as history.
 #[test_case(TaskStatus::Pending, false ; "pending instance deleted")]
 #[test_case(TaskStatus::Scheduled, false ; "scheduled instance deleted")]
 #[test_case(TaskStatus::Completed, true ; "completed instance delinked")]
@@ -584,10 +567,8 @@ fn orphaned_no_templates_returns_empty() {
     );
 }
 
-// For each row: (update input, seeded status, is_pinned, expected_survives).
-// The template starts with weekly-Mon cadence; the instance is seeded with a
-// future deadline (test_now + 30 days) so the deadline > now filter includes
-// it in the candidate set for deletion on cadence changes.
+// The deadline > now filter includes the instance in the candidate set for
+// deletion on cadence changes.
 #[test_case(
     UpdateTemplateInput { title: Some("New".to_owned()), ..UpdateTemplateInput::default() },
     TaskStatus::Pending, false, true
@@ -621,6 +602,7 @@ fn orphaned_no_templates_returns_empty() {
     TaskStatus::Pending, false, false
     ; "start_date change deletes open unpinned future instance"
 )]
+// test_case passes arguments by value.
 #[allow(clippy::needless_pass_by_value)]
 fn update_template_instance_survival(
     input: UpdateTemplateInput,
@@ -666,9 +648,7 @@ fn update_template_instance_survival(
 
 #[test]
 fn update_template_cadence_change_preserves_overdue_instance() {
-    // An open instance whose deadline is already past is not deleted by a
-    // cadence change — auto_cancel_overdue handles overdue cleanup, not
-    // the cadence-edit path.
+    // auto_cancel_overdue handles overdue cleanup, not the cadence-edit path.
     // Task::test_default() deadline = fixture_base() + 7 days (2026-07-08),
     // which is before test_now() (2030-01-01) → overdue.
     let store = test_store_with_config(default_config());

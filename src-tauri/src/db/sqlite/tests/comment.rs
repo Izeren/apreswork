@@ -24,8 +24,6 @@ fn make_comment(task_id: &str, id: &str) -> Comment {
     Comment::test_default().with_id(id).with_task(task_id)
 }
 
-/// Seed one comment per `(id, hour)` pair (same day, `hour` as both the
-/// created/updated timestamp), then return the listed ids in order.
 fn seed_and_list_ids(store: &SqliteStore, task_id: &str, entries: &[(&str, u32)]) -> Vec<String> {
     for (id, hour) in entries {
         let ts = Utc.with_ymd_and_hms(2026, 7, 13, *hour, 0, 0).unwrap();
@@ -162,8 +160,6 @@ fn list_excludes_other_tasks_comments() {
         .collect();
     assert_eq!(ids, vec!["c-mine"]);
 }
-
-// ── Foreign-key integrity (M12.8) ───────────────────────────────────────
 
 #[test]
 fn create_for_missing_task_fails() {

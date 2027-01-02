@@ -29,8 +29,6 @@ fn empty_update_input() -> UpdateTaskInput {
     UpdateTaskInput::default()
 }
 
-/// Set `input.status = Some(target)`, run `update_task` for `"task-1"`,
-/// assert it succeeds, and assert the resulting task's status is `target`.
 /// Shared by tests that only check the transition succeeded, not side effects.
 fn assert_status_transition_succeeds(
     store: &dyn Store,
@@ -105,7 +103,6 @@ fn create_task_validation_error() {
 fn create_task_uses_default_schedule() {
     let store = test_store();
     let input = valid_create_input();
-    // schedule_id is None in the input
     let task = create_task(&store, input, test_now()).expect("should succeed");
     assert_eq!(task.schedule_id, default_schedule_id(&store));
 }
@@ -144,7 +141,6 @@ fn create_task_with_status_backlog() {
 #[test]
 fn create_task_rejects_splittable_min_chunk_exceeds_largest_window() {
     let store = test_store();
-    // Schedule: 25-min window; task min_chunk=30 (splittable, 30 > 25 → fail)
     store
         .create_schedule(&schedule_with_window("tiny-sched", 25))
         .expect("seed schedule");
@@ -162,7 +158,6 @@ fn create_task_rejects_splittable_min_chunk_exceeds_largest_window() {
 #[test]
 fn create_task_rejects_no_split_duration_exceeds_largest_window() {
     let store = test_store();
-    // Schedule: 50-min window; task duration=60, no_split=true → 60 > 50 → fail
     store
         .create_schedule(&schedule_with_window("small-sched", 50))
         .expect("seed schedule");
@@ -180,8 +175,7 @@ fn create_task_rejects_no_split_duration_exceeds_largest_window() {
 #[test]
 fn create_task_rejects_auto_no_split_duration_exceeds_largest_window() {
     let store = test_store();
-    // Schedule: 19-min window; duration=20, min_chunk=30 → auto-no-split (20≤30),
-    // then check duration(20) > largest(19) → fail
+    // Auto-no-split applies when duration is at most min_chunk.
     store
         .create_schedule(&schedule_with_window("micro-sched", 19))
         .expect("seed schedule");
@@ -296,7 +290,6 @@ fn update_task_partial_patch() {
 
     let updated = update_task(&store, "task-1", input, test_now()).expect("should succeed");
     assert_eq!(updated.title, "New title");
-    // Unchanged fields
     assert_eq!(updated.description, Some("Original desc".to_owned()));
     assert_eq!(updated.priority, Priority::Low);
     assert_eq!(updated.labels, vec!["label1"]);
@@ -347,7 +340,6 @@ fn update_task_validation_error() {
 #[test]
 fn update_task_rejects_raising_min_chunk_beyond_largest_window() {
     let store = test_store();
-    // Schedule: 50-min window; task min_chunk=30 (splittable 30≤50 → fits)
     store
         .create_schedule(&schedule_with_window("sched-50", 50))
         .expect("seed schedule");
@@ -361,7 +353,6 @@ fn update_task_rejects_raising_min_chunk_beyond_largest_window() {
     };
     store.create_task(&task).expect("seed task");
 
-    // Raise min_chunk to 60 → 60 > 50 → fail
     let mut input = empty_update_input();
     input.min_chunk_minutes = Some(60);
     let result = update_task(&store, "task-cap1", input, test_now());
@@ -374,11 +365,9 @@ fn update_task_rejects_raising_min_chunk_beyond_largest_window() {
 #[test]
 fn update_task_rejects_schedule_reassignment_that_makes_task_unfit() {
     let store = test_store();
-    // Big schedule (task currently fits)
     store
         .create_schedule(&schedule_with_window("big-sched", 120))
         .expect("seed big-sched");
-    // Small schedule (task won't fit after reassignment)
     store
         .create_schedule(&schedule_with_window("small-sched", 25))
         .expect("seed small-sched");
@@ -393,7 +382,6 @@ fn update_task_rejects_schedule_reassignment_that_makes_task_unfit() {
     };
     store.create_task(&task).expect("seed task");
 
-    // Reassign to small schedule: min_chunk=30 > 25 → fail
     let mut input = empty_update_input();
     input.schedule_id = Some("small-sched".to_owned());
     let result = update_task(&store, "task-cap2", input, test_now());
@@ -406,8 +394,6 @@ fn update_task_rejects_schedule_reassignment_that_makes_task_unfit() {
 #[test]
 fn update_task_rejects_no_split_toggle_when_duration_does_not_fit() {
     let store = test_store();
-    // Schedule: 50-min window; task duration=60, min_chunk=30, no_split=false
-    // Splittable check passes (min_chunk=30 ≤ 50); no_split=false is stored.
     store
         .create_schedule(&schedule_with_window("sched-50b", 50))
         .expect("seed schedule");
@@ -421,7 +407,6 @@ fn update_task_rejects_no_split_toggle_when_duration_does_not_fit() {
     };
     store.create_task(&task).expect("seed task");
 
-    // Set no_split=true: now check duration(60) > largest(50) → fail
     let mut input = empty_update_input();
     input.no_split = Some(true);
     let result = update_task(&store, "task-cap3", input, test_now());
@@ -451,7 +436,6 @@ fn update_task_terminal_task_cosmetic_edit_skips_capacity_validation(status: Tas
     // Bypass service: insert directly so capacity check is not run on create.
     store.create_task(&task).expect("seed terminal task");
 
-    // Title-only edit on a terminal task — capacity validation must be skipped.
     let mut input = empty_update_input();
     input.title = Some("Renamed".to_owned());
     let result = update_task(&store, "task-done", input, test_now());
@@ -498,7 +482,6 @@ fn update_task_bogus_schedule_reassignment_returns_not_found() {
     );
 }
 
-/// A recurring instance with window [03-02 00:00, expire 03-09 23:59].
 fn recurring_instance(id: &str) -> Task {
     let base = make_task(id)
         .with_template("tmpl-x")
@@ -561,8 +544,8 @@ fn update_task_recurring_instance_deadline_bounds(deadline: DateTime<Utc>, ok: b
 
 #[test]
 fn update_task_allows_timing_changes_on_non_recurring_task() {
-    // A normal (non-recurring) task has no cadence anchor — start and deadline
-    // are freely editable (no window constraint), as long as start ≤ deadline.
+    // Non-recurring tasks have no cadence anchor, so start and deadline are
+    // freely editable while start is at most deadline.
     let store = test_store();
     seed_task(&store, &make_task("task-1"));
 
@@ -602,13 +585,9 @@ fn update_task_status_transition(from: TaskStatus, to: TaskStatus, should_succee
     }
 }
 
-/// Leaving `Scheduled` for `Backlog` must delete the task's non-fixed,
-/// non-completed ("auto") chunks — otherwise they linger as ghosts on the
-/// calendar, since the incremental reschedule this transition used to
-/// trigger excludes Backlog tasks from `get_schedulable_tasks`. Fixed
-/// (user-pinned) chunks and completed chunks (history) are kept — unlike
-/// `cancel_task` (lifecycle.rs), which deletes all scheduled chunks
-/// regardless of `is_fixed`.
+/// Leaving `Scheduled` for `Backlog` deletes auto chunks, because the scheduler
+/// skips `Backlog` tasks and their chunks would stay as ghosts on the calendar.
+/// Unlike `cancel_task` (lifecycle.rs), fixed and completed chunks are kept.
 #[test]
 fn update_task_scheduled_to_backlog_deletes_auto_chunks_only() {
     let store = test_store();
@@ -741,15 +720,13 @@ fn update_task_rejects_inconsistent_date_patch(
 #[test_case(TaskStatus::Cancelled ; "cancelled terminal task skips date check")]
 fn update_task_terminal_task_skips_date_validation(status: TaskStatus) {
     let store = test_store();
-    // Bypass service validation: seed directly with inverted dates.
+    // see update_task_terminal_task_cosmetic_edit_skips_capacity_validation
     let mut task = make_task("task-term");
     task.status = status;
     task.start_date = Some(utc(2026, 9, 1, 0, 0));
     task.deadline = Some(utc(2026, 1, 1, 0, 0)); // start > deadline (inverted)
     seed_task(&store, &task);
 
-    // Cosmetic description edit — must succeed for terminal tasks regardless of
-    // legacy bad dates (capacity and date checks are both skipped).
     let mut input = empty_update_input();
     input.description = Some(Some("edited description".to_owned()));
     let result = update_task(&store, "task-term", input, test_now());
@@ -811,7 +788,6 @@ fn delete_task_recurring_cancels() {
 
     delete_task(&store, "task-1", test_now()).expect("should succeed");
 
-    // Task should still exist but be cancelled
     let cancelled = store
         .get_task("task-1")
         .unwrap()

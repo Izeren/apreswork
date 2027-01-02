@@ -12,8 +12,6 @@ use super::{
     TEST_PROFILE_ID, TEST_PROFILE_NAME,
 };
 
-/// Shared by all T2.4 switch tests to avoid repeating the
-/// `build_router_with_profiles` + `json_request` call.
 async fn post_switch(
     state: impl Into<crate::state::ActiveState>,
     profiles: std::sync::Arc<crate::profiles::ProfilesState>,

@@ -1,9 +1,7 @@
 // Copyright 2026 Aleksandr Iushmanov (@izeren)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Backup Tauri commands: status card feed, the enable toggle, manual
-//! "Back up now", and file export/import. Thin wrappers per the layering
-//! invariant — parse, call service, return.
+//! Thin wrappers per the layering invariant: parse, call service, return.
 
 // Tauri command signatures require by-value `State` and `String` params;
 // the `#[tauri::command]` macro handles extraction from IPC.
@@ -52,12 +50,9 @@ pub fn set_backup_enabled(
     read_backup_status(&state)
 }
 
-/// Run the manual-backup snapshot/upload, then re-read fresh status.
-///
 /// Shared by the `backup_now` Tauri command and the REST
-/// `POST /api/backup/now` handler — each awaits this via its own
-/// `spawn_blocking`-flavored helper (see the "Provider / async lore" note in
-/// `src-tauri/CLAUDE.md` for why those stay separate).
+/// `POST /api/backup/now` handler. Each keeps its own `spawn_blocking` wrapper
+/// (see the "Provider / async lore" note in `src-tauri/CLAUDE.md`).
 ///
 /// # Errors
 ///
@@ -71,10 +66,7 @@ pub fn run_backup_now(handles: BackupWriteHandles) -> Result<BackupStatus, AppEr
 }
 
 /// Manual "Back up now": bypasses the dirty/interval gates but keeps the
-/// stale-writer guard (Decision 5); returns fresh status for the card. See
-/// [`run_backup_now`] for the snapshot/upload behavior.
-///
-/// Uses `spawn_blocking` because the upload is blocking HTTP.
+/// stale-writer guard (Decision 5). Uses `spawn_blocking` because the upload is blocking HTTP.
 ///
 /// # Errors
 ///
@@ -88,10 +80,7 @@ pub async fn backup_now(active: tauri::State<'_, ActiveState>) -> Result<BackupS
         .map_err(|e| AppError::Internal(format!("backup task failed: {e}")))?
 }
 
-/// Write a backup archive of the live database to `path` (manual export,
-/// M11.3). The path comes from the frontend's save dialog.
-///
-/// Uses `spawn_blocking` because the snapshot + write are blocking I/O.
+/// The path comes from the frontend save dialog.
 ///
 /// # Errors
 ///
@@ -112,11 +101,9 @@ pub async fn export_backup_to_file(
     .map_err(|e| AppError::Internal(format!("export task failed: {e}")))?
 }
 
-/// Verify + stage a manual import, then restart the app; the swap happens
-/// during the next activation, before the store opens (restarting is the
-/// safe way to replace the database file under the live store).
-///
-/// On success this never returns: the process restarts.
+/// The swap happens during the next activation, before the store opens
+/// (restarting is the safe way to replace the database file under the live
+/// store).
 ///
 /// # Errors
 ///

@@ -41,6 +41,8 @@ struct MockBackupTarget {
 }
 
 impl MockBackupTarget {
+    /// A connected mock target with no remote backup. Its download fails with
+    /// [`NO_BACKUP_ON_TARGET`].
     fn available() -> Self {
         Self {
             available: true,
@@ -64,6 +66,7 @@ impl MockBackupTarget {
         self
     }
 
+    /// Makes every freshness probe fail with `AppError::Backup(msg)`.
     fn with_meta_error(mut self, msg: &str) -> Self {
         self.meta = Err(msg.to_owned());
         self
@@ -85,6 +88,8 @@ impl MockBackupTarget {
         self
     }
 
+    /// Calls `f` with the recorded uploads while it holds their lock.
+    /// Panics when the lock is poisoned.
     fn with_uploads<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&[(Vec<u8>, RemoteBackupMeta)]) -> R,
@@ -130,6 +135,8 @@ fn test_dir() -> tempfile::TempDir {
     tempdir().expect("test tempdir")
 }
 
+/// A temp dir with a profile database that has backup enabled and `last_mutation` at `base_at()`.
+/// Panics when the database cannot be written.
 fn seeded_dir_10h() -> tempfile::TempDir {
     let dir = test_dir();
     seed_profile_db(dir.path(), true, Some(utc(2026, 7, 12, 10, 0)));
@@ -143,6 +150,8 @@ fn remote_meta(last_mutation: Option<DateTime<Utc>>) -> RemoteBackupMeta {
     }
 }
 
+/// Writes `last_mutation` into the config of `store`, and `None` clears it.
+/// Panics when the config cannot be read or written.
 fn set_last_mutation(store: &SqliteStore, last_mutation: Option<DateTime<Utc>>) {
     let mut config = store.get_config().expect("config");
     config.last_mutation = last_mutation;
@@ -150,6 +159,8 @@ fn set_last_mutation(store: &SqliteStore, last_mutation: Option<DateTime<Utc>>) 
 }
 
 /// An opted-in store with the given freshness/bookkeeping state.
+/// A `None` for `last_export` writes no export stamp.
+/// Panics when the store cannot be written.
 fn enabled_store(
     last_mutation: Option<DateTime<Utc>>,
     last_export: Option<DateTime<Utc>>,
@@ -168,6 +179,8 @@ fn enabled_store(
 }
 
 /// A real backup archive whose embedded database has `last_mutation`.
+/// `None` gives an embedded database with no `last_mutation`.
+/// Panics when the test store or the backup zip cannot be written.
 fn valid_backup_zip(last_mutation: Option<DateTime<Utc>>) -> Vec<u8> {
     let store = test_store();
     set_last_mutation(&store, last_mutation);
@@ -176,6 +189,9 @@ fn valid_backup_zip(last_mutation: Option<DateTime<Utc>>) -> Vec<u8> {
 }
 
 /// Materialize a migrated profile database on disk for the pre-open peeks.
+/// With `backup_enabled` false the backup flag is not written, so the profile reads as never
+/// opted in. A `last_mutation` of `None` leaves the config stamp unset.
+/// Panics when the store or the write to `profile_dir` fails.
 fn seed_profile_db(profile_dir: &Path, backup_enabled: bool, last_mutation: Option<DateTime<Utc>>) {
     let store = test_store();
     if backup_enabled {
@@ -190,6 +206,7 @@ fn seed_profile_db(profile_dir: &Path, backup_enabled: bool, last_mutation: Opti
 }
 
 /// A zip built in-test with arbitrary entries (for malformed-archive cases).
+/// Panics when a zip entry or the zip cannot be written.
 fn zip_with_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default();
@@ -200,29 +217,37 @@ fn zip_with_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
     writer.finish().expect("finish zip").into_inner()
 }
 
+/// `None` when `key` is not set. Panics when the read fails.
 fn config_value(store: &SqliteStore, key: &str) -> Option<String> {
     store.get_config_value(key).expect("config value")
 }
 
+/// An available mock target whose backup metadata and archive both have `last_mutation` at
+/// `noon_at()`. Panics when the archive cannot be built.
 fn target_with_newer_backup() -> MockBackupTarget {
     MockBackupTarget::available()
         .with_meta(Some(remote_meta(Some(utc(2026, 7, 12, 12, 0)))))
         .with_download(valid_backup_zip(Some(utc(2026, 7, 12, 12, 0))))
 }
 
+/// Writes a backup archive with `last_mutation` at `stamp` to [`IMPORT_ZIP_NAME`] in `dir` and
+/// returns that path. Panics when the write fails.
 fn write_import_zip(dir: &Path, stamp: DateTime<Utc>) -> std::path::PathBuf {
     let zip_path = dir.join("import.zip");
     std::fs::write(&zip_path, valid_backup_zip(Some(stamp))).expect("write");
     zip_path
 }
 
-/// A temp dir holding `import.zip` = a valid backup archive stamped at 09:00.
+/// A temp dir that holds [`IMPORT_ZIP_NAME`], a valid backup archive stamped at `earlier_at()`.
+/// Returns the temp dir, which removes the directory when dropped, and the path of the archive.
+/// Panics when the directory or the archive cannot be written.
 fn dir_with_import_zip() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = test_dir();
     let zip_path = write_import_zip(dir.path(), utc(2026, 7, 12, 9, 0));
     (dir, zip_path)
 }
 
+/// Panics unless `restore_check` on `dir` and `target` gives `Skipped(reason)`.
 fn assert_restore_skipped(dir: &Path, target: &MockBackupTarget, reason: RestoreSkipReason) {
     assert_eq!(
         restore_check(dir, target, test_now()),
@@ -230,6 +255,8 @@ fn assert_restore_skipped(dir: &Path, target: &MockBackupTarget, reason: Restore
     );
 }
 
+/// Runs `export_now` with a new work directory and the clock at `noon_at()`.
+/// The export records its outcome in `store`. Panics when the export fails.
 fn export_now_at_noon(store: &SqliteStore, target: &MockBackupTarget) -> ExportOutcome {
     let work = test_dir();
     export_now(store, target, work.path(), utc(2026, 7, 12, 12, 0)).expect("export")
@@ -373,6 +400,9 @@ fn export_now_uploads_over_an_older_or_absent_backup(
     );
 }
 
+/// Runs `export_now` on an opted-in store that changed at `base_at()` and has no export.
+/// Returns the error and the store, which holds the recorded error. Panics when the export
+/// succeeds.
 fn run_failing_export(target: &MockBackupTarget) -> (AppError, SqliteStore) {
     let store = enabled_store(Some(utc(2026, 7, 12, 10, 0)), None);
     let work = test_dir();
@@ -431,7 +461,6 @@ fn maybe_export_gate_matrix(
     last_export: Option<DateTime<Utc>>,
     expected: Option<ExportOutcome>,
 ) {
-    // now = 10:04; default interval 5 minutes.
     let store = enabled_store(last_mutation, last_export);
     let target = MockBackupTarget::available();
     let work = test_dir();
@@ -713,6 +742,7 @@ fn restore_check_fails_closed_when_verification_fails() {
         Some(utc(2026, 7, 12, 10, 0)),
         "local database untouched"
     );
+    // `is_file`, not `exists`: the swap_fails row puts a directory on this path.
     assert!(
         !dir.path()
             .join(format!("{DB_ENTRY_NAME}.pre-restore"))

@@ -27,14 +27,22 @@ pub mod traits;
 const GRACEFUL_EXIT_BACKUP_TIMEOUT_SECS: u64 = 5;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
-/// The store is created in `activate_profile` at startup for the last-used
-/// profile. The frontend gate is only a fallback (activation failure or empty
-/// registry).
+/// Starts the Tauri application and blocks until it exits.
+///
+/// Creates the app data and config directories and loads or adopts the profile
+/// registry. Starts the background trigger and backup timers and the REST API
+/// server, then activates the startup profile when one is saved. A failed server
+/// start or profile activation is logged, and the app keeps running. The log
+/// plugin is added in debug builds only. On exit, exports a bounded final backup
+/// of the active profile when one is active.
 ///
 /// # Panics
 ///
 /// Panics if the Tauri runtime fails to start (e.g., missing system
-/// dependencies, invalid configuration, or display server unavailable).
+/// dependencies, invalid configuration, or display server unavailable). Panics
+/// when setup fails: the data or config directory cannot be found or created,
+/// `profiles::adoption::load_or_adopt` gives an error, or the log plugin of a
+/// debug build cannot start.
 #[allow(clippy::too_many_lines)] // length is the declarative command registration list, not logic
 pub fn run() {
     tauri::Builder::default()
@@ -168,6 +176,7 @@ pub fn run() {
                 }
             });
 
+            // Data-touching activation: see profiles::activate.
             if let Some(entry) = fast_path {
                 // Best-effort: on failure the slot stays empty and
                 // the frontend falls back to the profile gate (retry there).

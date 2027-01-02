@@ -1,7 +1,8 @@
 // Copyright 2026 Aleksandr Iushmanov (@izeren)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tests for the `ExternalEventStore`, `GoogleAuthStore`, and `ChunkSyncStateStore` impls.
+//! Tests for the external event, Google auth, chunk sync state, config, and
+//! transaction store impls.
 
 use chrono::{TimeZone, Utc};
 use test_case::test_case;
@@ -140,7 +141,6 @@ fn replace_removes_missing_event() {
 fn history_retention() {
     let store = SqliteStore::new_in_memory();
 
-    // Event A: calendar "cal-a", on 2026-03-12 — OUTSIDE the window (2026-03-13).
     let ev_a = ExternalEventRecord {
         id: uuid::Uuid::now_v7().to_string(),
         calendar_id: "cal-a".to_owned(),
@@ -274,7 +274,6 @@ fn clear_all_external_events_empties_table() {
 #[test]
 fn google_auth_lifecycle() {
     let store = SqliteStore::new_in_memory();
-
     assert!(
         store.get_google_auth().expect("get 1").is_none(),
         "expect None before any set"
@@ -382,7 +381,6 @@ fn delete_external_events_for_calendar_removes_only_target() {
 #[test]
 fn delete_external_events_for_calendar_noop_when_absent() {
     let store = SqliteStore::new_in_memory();
-    // Deleting a calendar that has no rows must succeed without error.
     store
         .delete_external_events_for_calendar("cal-missing")
         .expect("delete missing calendar must not error");
@@ -439,7 +437,6 @@ fn tx_store_new_external_event_methods() {
         })
         .expect("with_tx new methods");
 
-    // Changes committed — verify outside the transaction.
     let ids = store.get_mirrored_calendar_ids().expect("get after tx");
     assert_eq!(ids, vec!["cal-a"]);
 }
@@ -464,7 +461,6 @@ fn with_tx_through_tx_store_impls() {
         })
         .expect("with_tx");
 
-    // Transaction committed — visible outside.
     let results = store
         .get_external_events_in_range(window_start(), window_end())
         .expect("get after tx");
@@ -484,7 +480,6 @@ fn config_value_via_tx_store() {
         })
         .expect("with_tx config value");
 
-    // Committed value is visible outside the transaction.
     let v = store.get_config_value("tx_cfg_key").expect("get after tx");
     assert_eq!(v, Some("tx_cfg_value".to_owned()));
 }
@@ -502,12 +497,10 @@ fn tx_store_remaining_impls() {
     let ts = chrono::Utc.with_ymd_and_hms(2026, 3, 13, 8, 0, 0).unwrap();
     store
         .with_tx(&mut |tx| {
-            // ExternalEventStore: clear_all_external_events via TxStore.
             tx.clear_all_external_events()?;
             let after_clear = tx.get_external_events_in_range(window_start(), window_end())?;
             assert!(after_clear.is_empty(), "events cleared inside tx");
 
-            // GoogleAuthStore via TxStore.
             let auth = GoogleAuthState {
                 calendar_id: Some("tx-cal-id".to_owned()),
                 connected_at: Some(ts),
@@ -518,7 +511,6 @@ fn tx_store_remaining_impls() {
             tx.clear_google_auth()?;
             assert!(tx.get_google_auth()?.is_none(), "cleared inside tx");
 
-            // ChunkSyncStateStore via TxStore.
             tx.clear_all_chunk_sync_state()?;
 
             Ok(())

@@ -5,8 +5,7 @@
 //! (`batch_sync_ops` and its codec helpers).
 //!
 //! Pure codec tests need no network; the end-to-end tests drive `batch_sync_ops`
-//! against a local 127.0.0.1 `multipart/mixed` mock — no request ever leaves the
-//! machine.
+//! against a local 127.0.0.1 `multipart/mixed` mock.
 
 use std::time::Duration;
 
@@ -89,7 +88,6 @@ fn events_and_event_paths_are_host_relative_and_encoded() {
         events_path("https://www.googleapis.com/calendar/v3", "cal-1").expect("prod events"),
         "/calendar/v3/calendars/cal-1/events"
     );
-    // Ids with reserved characters are percent-encoded.
     assert_eq!(
         event_path("http://api.test", "team@x.com", "a/b").expect("encoded"),
         "/calendars/team@x.com/events/a%2Fb"
@@ -317,8 +315,6 @@ fn retry_delay_grows_exponentially_honors_hint_and_caps() {
 
 #[test]
 fn classify_part_delete_permanent_error_errs() {
-    // A Delete failing with a non-404, non-retryable status is a permanent error
-    // (not idempotent-gone) → fails the whole cycle.
     let op = SyncOp::Delete {
         event_id: "evt-x".to_owned(),
     };
@@ -351,9 +347,9 @@ fn max_hint_cases(a: Option<Duration>, b: Option<Duration>, expected: Option<Dur
     assert_eq!(max_hint(a, b), expected);
 }
 
-/// Push the standard CUD op set through `batch_sync_ops` against `provider`
-/// (default batch-max, `"cal-1"`), then join the mock server `handle`. Shared
-/// by tests that only differ in how `provider`/`handle` were constructed.
+/// Runs the CUD ops as one batch against `provider` and joins the mock thread `handle`. Returns
+/// the op results and the requests the mock recorded. Panics when the batch fails or the mock
+/// thread panics.
 fn run_cud_batch(
     provider: &GoogleCalendarSync,
     handle: std::thread::JoinHandle<Vec<RecordedRequest>>,
@@ -372,11 +368,9 @@ fn run_cud_batch(
     (results, recorded)
 }
 
-/// Build the second batch response (`boundary=b2`, single ok `ok_event_part`
-/// keyed by `event_json`), pair it with the caller's first response `r1`
-/// (`boundary=b1`) into a two-response mock server, and seed a provider
-/// against it with `token`. Shared by tests exercising a retry/second-batch
-/// flow.
+/// Builds a provider whose batch endpoint answers with `r1_replies` to the first batch and one
+/// `event_json` part to the second. Starts the mock server on a new thread and returns its join
+/// handle.
 fn two_batch_response_env(
     r1: String,
     event_json: &'static str,
@@ -433,7 +427,6 @@ fn batch_sync_ops_retries_only_throttled_ops_and_preserves_order() {
 
     let (results, recorded) = run_cud_batch(&provider, handle);
 
-    // Results stay in original op order despite the update being retried later.
     assert_eq!(results, cud_results());
     assert_eq!(recorded.len(), 2);
     // The retry re-sends ONLY the throttled update, tagged with its original index.

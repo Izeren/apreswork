@@ -3,19 +3,12 @@
 
 //! Storage trait interfaces for all domain entities.
 //!
-//! Each sub-trait covers one aggregate root. The [`Store`] supertrait
-//! combines them so a single backend implementation can satisfy all
-//! storage needs.
-//!
 //! None of these traits require `Send + Sync`: [`Store::with_tx`]'s closure
-//! is handed a transaction-scoped view (`db::sqlite::TxStore`) that borrows a
+//! is handed a transaction-scoped view that borrows a
 //! `&Connection` directly and is neither `Send` nor `Sync` (rusqlite's
 //! `Connection` itself is not `Sync`), so a blanket bound here would make
 //! that view impossible to implement `Store` for. Long-lived, cross-thread
-//! store handles add the bound at their own type instead — see
-//! `AppState::store: Arc<dyn Store + Send + Sync>` and
-//! `RescheduleTrigger::store: Arc<dyn Store + Send + Sync>` — which is where
-//! the requirement actually belongs.
+//! store handles add the bound at their own type instead.
 
 use chrono::{DateTime, Utc};
 
@@ -60,7 +53,16 @@ pub trait TaskStore {
     /// Returns [`AppError::Database`] on storage failure.
     fn delete_task(&self, id: &str) -> Result<(), AppError>;
 
-    /// Query tasks matching the given filter criteria.
+    /// Return the tasks that match every set field of `filter`.
+    /// `search_text` is an ASCII case-insensitive substring of the title or description.
+    /// `statuses` and `priorities` match any listed value; an empty list leaves the field
+    /// unconstrained.
+    /// `labels` keeps tasks that carry all listed labels; `excluded_labels` keeps tasks that carry
+    /// none of them.
+    /// `unlabeled: Some(true)` keeps only tasks with no labels; `Some(false)` keeps only labeled
+    /// tasks.
+    /// `deadline_before` and `deadline_after` are exclusive bounds that exclude tasks without a
+    /// deadline.
     ///
     /// # Errors
     ///
@@ -69,7 +71,6 @@ pub trait TaskStore {
 
     /// Returns tasks eligible for scheduling: status IN (Pending, Scheduled)
     /// AND `time_logged_minutes < duration_minutes` (remaining time > 0).
-    /// Excludes Backlog, Completed, and Cancelled tasks.
     ///
     /// # Errors
     ///
@@ -79,8 +80,6 @@ pub trait TaskStore {
 
 /// Storage operations for [`Chunk`] entities.
 pub trait ChunkStore {
-    /// Persist a new chunk.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure.
@@ -93,22 +92,16 @@ pub trait ChunkStore {
     /// Returns [`AppError::Database`] on storage failure.
     fn get_chunk(&self, id: &str) -> Result<Option<Chunk>, AppError>;
 
-    /// Overwrite an existing chunk.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure.
     fn update_chunk(&self, chunk: &Chunk) -> Result<(), AppError>;
 
-    /// Delete a chunk by ID.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure.
     fn delete_chunk(&self, id: &str) -> Result<(), AppError>;
 
-    /// Return all chunks belonging to the given task.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure.
@@ -128,7 +121,7 @@ pub trait ChunkStore {
     /// Return [`AgendaItem`]s (chunks enriched with task title, priority, and
     /// labels) whose time range overlaps `[start, end)`.
     ///
-    /// Joins each chunk to its task in one query. A chunk whose task is absent
+    /// A chunk whose task is absent
     /// is excluded by the inner join — a state the schema forbids (`task_id` is
     /// `NOT NULL` with `ON DELETE CASCADE`), so the join makes it structurally
     /// unrepresentable rather than something callers must guard.
@@ -156,10 +149,7 @@ pub trait ChunkStore {
     /// Returns [`AppError::Database`] on storage failure.
     fn get_all_fixed_and_completed(&self) -> Result<Vec<Chunk>, AppError>;
 
-    /// All chunks that are both fixed (`is_fixed = true`) and `Scheduled`.
-    ///
     /// Excludes completed chunks — completed chunks must never be unlocked.
-    /// Used by the stale-lock release pass to find candidates for unlocking.
     ///
     /// # Errors
     ///
@@ -167,9 +157,6 @@ pub trait ChunkStore {
     fn get_fixed_scheduled_chunks(&self) -> Result<Vec<Chunk>, AppError>;
 
     /// Return all chunks with `status = Scheduled` and `end_time < cutoff`.
-    ///
-    /// Used by the past-due detection logic to find chunks that were scheduled
-    /// but whose end time has already passed (implying they were never completed).
     ///
     /// # Errors
     ///
@@ -179,8 +166,6 @@ pub trait ChunkStore {
 
 /// Storage operations for [`Schedule`] entities.
 pub trait ScheduleStore {
-    /// Persist a new schedule.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure.
@@ -201,22 +186,16 @@ pub trait ScheduleStore {
     /// Returns [`AppError::Database`] on storage failure.
     fn get_default_schedule(&self) -> Result<Schedule, AppError>;
 
-    /// Overwrite an existing schedule.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure.
     fn update_schedule(&self, schedule: &Schedule) -> Result<(), AppError>;
 
-    /// Delete a schedule by ID.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure.
     fn delete_schedule(&self, id: &str) -> Result<(), AppError>;
 
-    /// Return all schedules.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure.
@@ -225,9 +204,7 @@ pub trait ScheduleStore {
 
 /// Storage operations for [`RecurringTemplate`] entities.
 ///
-/// All CRUD methods persist/read the `template_labels` join table alongside
-/// the template. Labels are denormalized from the join table on read, and
-/// written to the join table on create/update (same pattern as [`TaskStore`]).
+/// Same label join-table pattern as [`TaskStore`].
 pub trait RecurringTemplateStore {
     /// Persist a new template and its labels.
     ///
@@ -257,8 +234,6 @@ pub trait RecurringTemplateStore {
     /// Returns [`AppError::Database`] on storage failure.
     fn delete_template(&self, id: &str) -> Result<(), AppError>;
 
-    /// Return all templates.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure.
@@ -267,10 +242,8 @@ pub trait RecurringTemplateStore {
 
 /// Read operations over the label join tables.
 ///
-/// Labels are not an aggregate root — they live denormalized in the
-/// `task_labels` and `template_labels` join tables owned by [`TaskStore`] and
-/// [`RecurringTemplateStore`]. This trait covers the cross-entity reads that
-/// belong to neither owner.
+/// Labels are not an aggregate root. This trait covers the cross-entity reads that belong
+/// to neither [`TaskStore`] nor [`RecurringTemplateStore`].
 pub trait LabelStore {
     /// Return every distinct label with its task usage count, ordered by
     /// label.
@@ -286,15 +259,11 @@ pub trait LabelStore {
 
 /// Read/update operations for the singleton [`AppConfig`].
 pub trait ConfigStore {
-    /// Return the current application configuration.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure.
     fn get_config(&self) -> Result<AppConfig, AppError>;
 
-    /// Overwrite the application configuration.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure.
@@ -354,17 +323,12 @@ pub trait ExternalEventStore {
 
     /// Delete ALL mirrored rows for `calendar_id` regardless of time window.
     ///
-    /// Used when a calendar is removed from the pull selection.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure.
     fn delete_external_events_for_calendar(&self, calendar_id: &str) -> Result<(), AppError>;
 
     /// Return the distinct `calendar_id` values present in `external_events`.
-    ///
-    /// Used to identify calendars that still have mirrored rows so that rows
-    /// for deselected calendars can be cleaned up on the next pull.
     ///
     /// # Errors
     ///
@@ -373,10 +337,8 @@ pub trait ExternalEventStore {
 
     /// Insert or update a single mirror row, keyed by `(calendar_id, event_id)`.
     ///
-    /// Used to echo an in-app user-event write (G11) into the local mirror
-    /// immediately, before the next full pull confirms it. On conflict the
-    /// existing row id is preserved (same shape as the bulk window upsert); the
-    /// caller's `id` is only used when the row is newly inserted.
+    /// On conflict the existing row id is preserved; the caller's `id` is only
+    /// used when the row is newly inserted.
     ///
     /// # Errors
     ///
@@ -406,8 +368,6 @@ pub trait ExternalEventStore {
 
 /// Storage operations for [`Comment`] entities (M12).
 pub trait CommentStore {
-    /// Persist a new comment.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure (including a
@@ -431,8 +391,6 @@ pub trait CommentStore {
     /// Returns [`AppError::Database`] on storage failure.
     fn update_comment(&self, comment: &Comment) -> Result<(), AppError>;
 
-    /// Delete a comment by ID.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure.
@@ -462,8 +420,6 @@ pub trait GoogleAuthStore {
     /// Returns [`AppError::Database`] on storage failure.
     fn set_google_auth(&self, auth: &GoogleAuthState) -> Result<(), AppError>;
 
-    /// Delete the link row (disconnect).
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure.
@@ -490,15 +446,11 @@ pub trait ChunkSyncStateStore {
     /// Returns [`AppError::Database`] on storage failure.
     fn upsert_chunk_sync_state(&self, state: &ChunkSyncState) -> Result<(), AppError>;
 
-    /// Delete the sync-base row for a chunk.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure.
     fn delete_chunk_sync_state(&self, chunk_id: &str) -> Result<(), AppError>;
 
-    /// Delete all sync-base rows (provider disconnect).
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Database`] on storage failure.

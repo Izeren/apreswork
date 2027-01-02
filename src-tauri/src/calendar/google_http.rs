@@ -1,9 +1,9 @@
 // Copyright 2026 Aleksandr Iushmanov (@izeren)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Retry/backoff policy lives here and ONLY here — all call sites import the
-//! single [`BackoffPolicy`] definition. Tokens are NEVER logged or included
-//! in error messages.
+//! Defines the [`BackoffPolicy`] that the Google calls use. The batch retry delay in
+//! `batch.rs` has its own ceiling, `MAX_BACKOFF`. Tokens are NEVER logged or included in error
+//! messages.
 
 use std::time::Duration;
 
@@ -15,6 +15,8 @@ use crate::traits::calendar_sync::{
     ExternalCalendar, ExternalEvent, RemoteChunkEvent, UserEventPayload,
 };
 
+/// Wraps an error message as `AppError::CalendarSync`, with the prefix
+/// `PARSE_ERR_PREFIX`. The message can be a JSON error or a body read error.
 fn parse_err(e: impl std::fmt::Display) -> AppError {
     AppError::CalendarSync(format!("Google API response parse error: {e}"))
 }
@@ -24,12 +26,11 @@ fn http_status_err(status_u16: u16) -> AppError {
 }
 
 /// Retry policy for Google API calls (403 / 429 rate-limit responses).
-///
-/// ONE definition used by every call site; never copy this struct.
 pub(crate) struct BackoffPolicy {
     /// Initial delay (doubles each retry attempt).
     pub base_delay: Duration,
-    /// Maximum number of total attempts (first try + retries).
+    /// Count of `StatusCode::FORBIDDEN` and `StatusCode::TOO_MANY_REQUESTS` responses at which the
+    /// call gives `Err`. A `StatusCode::UNAUTHORIZED` response is not counted.
     pub max_attempts: u32,
 }
 
@@ -42,6 +43,7 @@ impl Default for BackoffPolicy {
     }
 }
 
+/// One page of a list endpoint.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CalendarListResponse {
@@ -141,7 +143,11 @@ struct AppEventsListResponse {
 /// - **All other statuses** (2xx, 404, 5xx …): returned as-is so callers can
 ///   inspect the status and body as appropriate.
 ///
-/// Token material is NEVER included in error messages.
+/// Blocks the thread with `std::thread::sleep` during backoff. A network error from `send`
+/// gives `AppError::CalendarSync`.
+///
+/// A token error from `provider.access_token` is returned as `Err`, before the first request and
+/// during the 401 refresh.
 pub(crate) fn execute_authorized_raw(
     provider: &GoogleCalendarSync,
     backoff: &BackoffPolicy,
@@ -152,10 +158,7 @@ pub(crate) fn execute_authorized_raw(
     let mut refreshed_once = false;
     let mut backoff_attempt: u32 = 0;
 
-    // The loop terminates because:
-    //   - 401 is handled at most twice (second 401 → Err).
-    //   - 403/429 are capped by max_attempts (→ Err when exhausted).
-    //   - Any other status → returned to caller.
+    // Terminates: see the status rules in the doc comment above.
     loop {
         let started = std::time::Instant::now();
         let response = build(&token).send().map_err(|e| {
@@ -212,17 +215,15 @@ pub(crate) fn execute_authorized_raw(
     }
 }
 
-/// Send an authorized request with 401-refresh-once and 403/429 backoff.
+/// Send an authorized request and parse the JSON body of a 2xx reply.
 ///
-/// - **401**: refreshes the token once per logical call via
-///   `provider.access_token(now, true)`; a second 401 returns
-///   `Err("reconnect required: …")`.
-/// - **403 / 429**: sleeps `base_delay * 2^attempt` and retries up to
-///   `backoff.max_attempts` total attempts; exhausted → `Err`.
-/// - **Other non-2xx**: immediate `Err` (no retry).
-/// - **2xx**: parses the JSON body and returns the value.
+/// See [`execute_authorized_raw`] for the retry statuses.
 ///
-/// Token material is NEVER included in error messages.
+/// A non-2xx status gives the HTTP error, except a second 401, which gives the reconnect error.
+/// A network or token error from `execute_authorized_raw` gives `AppError::CalendarSync`.
+/// A body that cannot be read or is not JSON gives a parse error.
+///
+/// Blocks the thread with `std::thread::sleep` while `execute_authorized_raw` retries a response.
 fn send_authorized(
     provider: &GoogleCalendarSync,
     backoff: &BackoffPolicy,
@@ -318,8 +319,12 @@ fn fetch_all_pages<R: PagedResponse>(
     Ok(results)
 }
 
-/// Follows `nextPageToken` pagination until exhausted. Items without an `id`
-/// are skipped defensively.
+/// Lists the calendars. Entries without an `id` are dropped. A missing title is an empty
+/// string, and a missing `primary` is `false`.
+///
+/// The first failed page request or parse error is returned as `Err(AppError::CalendarSync)`.
+///
+/// Blocks the thread with `std::thread::sleep` while `execute_authorized_raw` retries a response.
 pub(crate) fn list_calendars(
     provider: &GoogleCalendarSync,
     backoff: &BackoffPolicy,
@@ -349,9 +354,11 @@ pub(crate) fn list_calendars(
         .collect())
 }
 
-/// Uses `singleEvents=true` so recurring events arrive pre-expanded. Follows
-/// `nextPageToken` pagination. The calendar id is percent-encoded via
-/// [`url::Url::path_segments_mut`] to handle ids containing `#` or `@`.
+/// Fetches the events of `calendar_id` between `start` and `end` from Google.
+/// Blocks the thread while it waits to retry a `StatusCode::FORBIDDEN` or
+/// `StatusCode::TOO_MANY_REQUESTS` response.
+/// Leaves out cancelled events and each event that `map_event` gives `None` for.
+/// Propagates the errors of `fetch_events_in_range`.
 pub(crate) fn list_events(
     provider: &GoogleCalendarSync,
     backoff: &BackoffPolicy,
@@ -382,9 +389,12 @@ pub(crate) fn list_events(
         .collect())
 }
 
-/// Returns `None` for cancelled events, items without an id, or items whose
-/// start/end cannot be parsed (with a `log::warn!` in that case). All policy
-/// for `busy` and `declined` lives here exclusively (Decision 5).
+/// Derives `busy` and `declined` for each event that is not cancelled and has an id, a start
+/// and an end (Decision 5). Gives `None` for the other events and logs a warning for a missing
+/// or unparseable start or end.
+/// `busy` is false for a transparent event and for a declined event.
+/// `declined` is true when the self attendee of the event has `responseStatus` `declined`.
+/// A missing summary gives an empty title.
 fn map_event(calendar_id: &str, item: &EventItem) -> Option<ExternalEvent> {
     if item.status.as_deref() == Some("cancelled") {
         return None;
@@ -417,12 +427,12 @@ fn map_event(calendar_id: &str, item: &EventItem) -> Option<ExternalEvent> {
         .iter()
         .any(|a| a.self_ && a.response_status.as_deref() == Some("declined"));
 
-    // Decision 5: transparent events (provider "free" status) are not busy;
-    // declined events are also not busy (scheduler may place chunks over them).
+    // Transparent means provider "free".
     let transparent = item.transparency.as_deref() == Some("transparent");
+    // The scheduler can place chunks over declined events.
     let busy = !transparent && !declined;
 
-    // A date-only `start` marks an all-day event. `start`/`end` above still carry
+    // `start`/`end` above still carry
     // the full local-day UTC span (parse_event_datetime); this only records the
     // original date-only representation for rendering + all-day write-back.
     let all_day = start_dt_field.date.is_some();
@@ -440,16 +450,17 @@ fn map_event(calendar_id: &str, item: &EventItem) -> Option<ExternalEvent> {
     })
 }
 
+/// Parses an RFC 3339 timestamp into UTC. Gives `None` when `s` is not RFC 3339.
 fn parse_rfc3339_utc(s: &str) -> Option<DateTime<Utc>> {
     chrono::DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|d| d.with_timezone(&Utc))
 }
 
-/// - `dateTime` field → parse RFC 3339 (includes UTC offset) → convert to UTC.
-/// - `date` field (all-day event) → midnight in the machine's local timezone
-///   → UTC.  Returns `None` if the local midnight is ambiguous/nonexistent
-///   (DST gap edge case).
+/// UTC instant of an event start or end. `date_time` wins over `date`. A date-only value is
+/// local midnight of that day, and an ambiguous midnight takes the earlier instant. Gives
+/// `None` when neither field parses or local midnight does not exist. A `date_time` that does not
+/// parse gives `None`, even when `date` parses.
 fn parse_event_datetime(dt: &EventDateTime) -> Option<DateTime<Utc>> {
     if let Some(dt_str) = &dt.date_time {
         return parse_rfc3339_utc(dt_str);
@@ -458,8 +469,6 @@ fn parse_event_datetime(dt: &EventDateTime) -> Option<DateTime<Utc>> {
     if let Some(date_str) = &dt.date {
         let naive = NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok()?;
         let naive_midnight = naive.and_hms_opt(0, 0, 0)?;
-        // `.earliest()` resolves ambiguous local times (DST fallback); returns
-        // None when local midnight is unrepresentable (DST gap).
         return naive_midnight
             .and_local_timezone(Local)
             .earliest()
@@ -469,9 +478,11 @@ fn parse_event_datetime(dt: &EventDateTime) -> Option<DateTime<Utc>> {
     None
 }
 
-/// Create the dedicated "Après Work" calendar and return its provider calendar ID.
+/// Creates a calendar with the title `CALENDAR_TITLE` and returns its id.
 ///
-/// POST `{api_base}/calendars` with `{"summary": "Après Work"}`.
+/// A failed request or a response without an id gives `AppError::CalendarSync`.
+///
+/// Blocks the thread with `std::thread::sleep` while `execute_authorized_raw` retries a response.
 pub(crate) fn create_calendar(
     provider: &GoogleCalendarSync,
     backoff: &BackoffPolicy,
@@ -489,11 +500,15 @@ pub(crate) fn create_calendar(
     Ok(resp.id)
 }
 
-/// Fetch app-owned events on the dedicated calendar overlapping `[start, end)`.
+/// Filters to events that have the private extended property [`CHUNK_MARKER_KEY`].
+/// Cancelled events are not returned. A missing summary gives an empty title.
 ///
-/// Filters to events bearing `extendedProperties.private.apreswork_chunk_id`.
-/// Items missing an id or with unparseable times are skipped with a warn log.
-/// Follows `nextPageToken` pagination.
+/// Skips events without an id, and events whose start or end is absent or unparseable, with a
+/// warning.
+///
+/// A failed page request or parse, or an invalid API base, gives `AppError::CalendarSync`.
+///
+/// Blocks the thread with `std::thread::sleep` while `execute_authorized_raw` retries a response.
 pub(crate) fn list_app_calendar_events(
     provider: &GoogleCalendarSync,
     backoff: &BackoffPolicy,
@@ -558,7 +573,8 @@ pub(crate) fn list_app_calendar_events(
 }
 
 /// App-owned events are always timed (never all-day), so only `dateTime` is consulted.
-/// `which` (`"start"`/`"end"`) names the field in the log.
+///
+/// Gives `None` when `dateTime` is missing or unparseable, and logs a warning.
 fn parse_app_event_time(
     field: Option<&EventTime>,
     event_id: &str,
@@ -573,14 +589,17 @@ fn parse_app_event_time(
     parsed
 }
 
-/// Delete an event from the dedicated app calendar.
-///
 /// 204 No Content (deleted) and 404 Not Found (already gone) are both treated
 /// as success — this makes the operation idempotent.
 ///
 /// Uses `execute_authorized_raw` directly (instead of `send_authorized`) because
 /// a successful DELETE returns 204 with no body, which `send_authorized`'s JSON
 /// parse would reject.
+///
+/// Other non-success statuses give an HTTP error, except a second 401, which gives the reconnect
+/// error. An invalid API base and a network or token error give `AppError::CalendarSync`.
+///
+/// Blocks the thread with `std::thread::sleep` while `execute_authorized_raw` retries a response.
 pub(crate) fn delete_event(
     provider: &GoogleCalendarSync,
     backoff: &BackoffPolicy,
@@ -608,11 +627,10 @@ pub(crate) fn delete_event(
     Ok(())
 }
 
-/// Map an `events.insert` / `events.patch` response body to [`ExternalEvent`].
+/// Both write endpoints return the full event resource.
 ///
-/// Both write endpoints return the full event resource. Mapping through
-/// [`map_event`] keeps `busy` / `declined` derivation in one place (Decision 5)
-/// rather than letting the caller assume defaults.
+/// Gives `AppError::CalendarSync` when `map_event` gives `None`. A body that does not match the
+/// event shape gives `AppError::CalendarSync`.
 fn map_write_response(
     calendar_id: &str,
     json: serde_json::Value,
@@ -658,6 +676,13 @@ fn user_event_body(payload: &UserEventPayload) -> serde_json::Value {
     })
 }
 
+/// Updates the event with `PATCH` when `event_id` is `Some`, otherwise creates one with
+/// `POST`.
+///
+/// Gives `AppError::CalendarSync` when the URL cannot be built, when the request fails, or when
+/// the response does not map to an event.
+///
+/// Blocks the thread with `std::thread::sleep` while `execute_authorized_raw` retries a response.
 fn send_user_event_request(
     provider: &GoogleCalendarSync,
     backoff: &BackoffPolicy,
@@ -680,11 +705,7 @@ fn send_user_event_request(
     map_write_response(calendar_id, json)
 }
 
-/// Create a user-owned event on `calendar_id` and return the mirror event.
-///
-/// Unlike the chunk-create body, stamps NO `extendedProperties.private.apreswork_chunk_id`
-/// marker and sets no `reminders` override (the calendar's default reminders
-/// apply, which is what a user expects for their own event).
+/// Sets no `reminders` override, so the calendar's default reminders apply.
 pub(crate) fn create_user_event(
     provider: &GoogleCalendarSync,
     backoff: &BackoffPolicy,
@@ -695,10 +716,7 @@ pub(crate) fn create_user_event(
     send_user_event_request(provider, backoff, now, calendar_id, None, payload)
 }
 
-/// Update a user-owned event's time/content and return the mirror event.
-///
-/// PATCH with `summary` / `description` / `start` / `end` only — no chunk
-/// marker is ever written. A `null` description clears the field (merge-patch
+/// A `null` description clears the field (merge-patch
 /// semantics), matching a user who empties the description in the editor.
 pub(crate) fn update_user_event(
     provider: &GoogleCalendarSync,
@@ -720,7 +738,12 @@ fn api_base_of(provider: &GoogleCalendarSync) -> String {
         .to_owned()
 }
 
-/// Callers take `.to_string()` (absolute) or `.path()` (relative).
+/// Builds the URL of the events of `calendar_id`, or of the event `event_id` when it is `Some`.
+/// `None` gives the collection URL.
+/// Each id is one path segment, percent-encoded by [`url::Url::path_segments_mut`]: for example,
+/// `#` becomes `%23` and `@` stays as it is.
+///
+/// Gives `AppError::CalendarSync` when `api_base` is not a URL or cannot be a base.
 fn build_events_url(
     api_base: &str,
     calendar_id: &str,

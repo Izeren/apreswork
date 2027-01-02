@@ -1,9 +1,6 @@
 // Copyright 2026 Aleksandr Iushmanov (@izeren)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tests for `disconnect_provider`, `parse_pull_calendar_ids`,
-//! `pull_external_events`, `get_pull_calendars`, and `set_pull_calendars`.
-
 use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, Utc};
@@ -55,7 +52,7 @@ fn make_store_with_sync_data() -> SqliteStore {
         .replace_external_events_in_window("cal-id", window_start, window_end, &[event])
         .expect("seed external_events");
 
-    // Seed chunk_sync_state row: needs a task + chunk for FK.
+    // FK: chunk_sync_state needs a task and a chunk first.
     let task = Task::test_default().with_id("t-sync");
     seed_task(&store, &task);
     let chunk = Chunk::test_default().with_id("c-sync").with_task("t-sync");
@@ -76,9 +73,9 @@ fn make_store_with_sync_data() -> SqliteStore {
     store
 }
 
-/// Build an [`ExternalEventRecord`] with `end_time` = `start_time` + 1h and
-/// `updated_at` = `start_time` — the shape every seed fixture in this module
-/// needs; callers wanting other cadences build the struct directly.
+/// Test record of an external event that starts at `start_time`. The end is
+/// `TEST_EVENT_LEN_HOURS` after the start, `declined` and `all_day` are false, and `updated_at`
+/// is `start_time`.
 fn ext_event_record(
     id: &str,
     calendar_id: &str,
@@ -102,6 +99,8 @@ fn ext_event_record(
     }
 }
 
+/// Stores `ids` as the `pull_calendar_ids` config value without validation. `ids` must be JSON
+/// array text. Panics when the config write fails.
 fn select_pull_calendars(store: &SqliteStore, ids: &str) {
     store
         .set_config_value("pull_calendar_ids", ids)
@@ -140,6 +139,10 @@ fn deselection_test_store() -> (SqliteStore, DateTime<Utc>, DateTime<Utc>, DateT
     )
 }
 
+/// Pulls from an available calendar that has no events, and checks that the
+/// `external_events` row count stays `expected`. Panics when the count is not
+/// `expected` before the pull or after it, with `msg` as the message of the
+/// second check. Panics when `pull_external_events` returns an error.
 fn assert_empty_pull_preserves_count(
     store: &SqliteStore,
     now: DateTime<Utc>,
@@ -225,7 +228,6 @@ fn disconnect_provider_error_propagates_db_rows_remain() {
 #[test]
 fn disconnect_provider_noop_clears_db_tables() {
     // NoopCalendarSync.disconnect() always returns Ok(());
-    // verify the DB wipe still runs.
     let store = make_store_with_sync_data();
     disconnect_provider(&store, &NoopCalendarSync).expect("disconnect noop");
     assert_eq!(count_rows(&store, "google_auth"), 0);
@@ -233,6 +235,8 @@ fn disconnect_provider_noop_clears_db_tables() {
     assert_eq!(count_rows(&store, "external_events"), 0);
 }
 
+/// Asserts that `got` equals `want`. Two `AppError::Validation` results match
+/// each other whatever their messages are. Panics on any other mismatch.
 fn assert_ids_result(got: Result<Vec<String>, AppError>, want: Result<Vec<String>, AppError>) {
     match (got, want) {
         (Ok(got), Ok(want)) => assert_eq!(got, want),
@@ -270,7 +274,7 @@ fn parse_pull_calendar_ids_parametrized(
     Err(AppError::Validation(String::new()));
     "malformed_returns_validation_error"
 )]
-// test_case passes Result<Vec<String>, AppError> by value; the Ok variant uses owned Strings.
+// see parse_pull_calendar_ids_parametrized
 #[allow(clippy::needless_pass_by_value)]
 fn get_pull_calendars_parametrized(raw: Option<&str>, expected: Result<Vec<String>, AppError>) {
     let store = test_store_with_config(default_config());
@@ -314,7 +318,7 @@ fn set_pull_calendars_writes_raw_json(ids: &[&str], expected_raw: &str) {
     vec!["cal-1".to_owned(), "cal-2".to_owned(), "cal-3".to_owned()];
     "roundtrip"
 )]
-// test_case passes Vec<String> by value; the inner owned Strings are correct.
+// see parse_pull_calendar_ids_parametrized
 #[allow(clippy::needless_pass_by_value)]
 fn set_pull_calendars_deduplicates(input: Vec<String>, expected: Vec<String>) {
     let store = test_store_with_config(default_config());
@@ -326,7 +330,7 @@ fn set_pull_calendars_deduplicates(input: Vec<String>, expected: Vec<String>) {
 #[test]
 fn set_pull_calendars_blank_id_returns_validation_error_and_does_not_write() {
     let store = test_store_with_config(default_config());
-    // Migration 005 seeds pull_calendar_ids to ""; record what it is BEFORE.
+    // migration_001.rs seeds pull_calendar_ids to "".
     let before = store
         .get_config_value("pull_calendar_ids")
         .expect("get before");
@@ -338,7 +342,6 @@ fn set_pull_calendars_blank_id_returns_validation_error_and_does_not_write() {
         "expected Validation error, got: {err:?}"
     );
 
-    // The config key must not have changed (no write on error).
     let after = store
         .get_config_value("pull_calendar_ids")
         .expect("get after");
@@ -366,7 +369,6 @@ fn pull_noop_when_unavailable() {
 
 #[test]
 fn pull_noop_when_no_calendars_selected() {
-    // Default seed has pull_calendar_ids = "" → no calendars configured.
     let store = test_store_with_config(default_config());
 
     let sync = MockCalendarSync::new(true, HashMap::new());
@@ -489,7 +491,6 @@ fn pull_second_run_applies_remote_changes() {
     assert!(event_ids.contains(&"ev-C"), "ev-C must be present");
     assert!(!event_ids.contains(&"ev-B"), "ev-B must be removed");
 
-    // ev-A must retain the same row id (upsert, not delete+insert).
     let updated_a = after_second
         .iter()
         .find(|e| e.event_id == "ev-A")
@@ -532,13 +533,10 @@ fn pull_error_on_second_calendar_keeps_first() {
     assert_eq!(rows[0].calendar_id, "cal-a");
 }
 
-/// Rows for a deselected calendar must be removed on pull; selected calendar
-/// rows must survive.
 #[test]
 fn deselected_calendar_rows_cleared_on_pull() {
     let (store, now, window_start, window_end) = deselection_test_store();
 
-    // Seed rows for both cal-a and cal-b via direct store calls.
     let ev_a = ext_event_record("row-a", "cal-a", "ev-a1", "Event A", true, now);
     let ev_b = ext_event_record("row-b", "cal-b", "ev-b1", "Event B", true, now);
     store
@@ -549,7 +547,6 @@ fn deselected_calendar_rows_cleared_on_pull() {
         .expect("seed cal-b");
     assert_eq!(count_rows(&store, "external_events"), 2);
 
-    // Select only cal-a; cal-b is deselected.
     select_pull_calendars(&store, r#"["cal-a"]"#);
 
     let sync = MockCalendarSync::new(true, HashMap::new());
@@ -612,9 +609,6 @@ fn selected_calendar_rows_not_touched_on_pull() {
 
     select_pull_calendars(&store, r#"["cal-a"]"#);
 
-    // The historical row is outside the pull window → not removed by
-    // replace_external_events_in_window. The deselected-calendar cleanup
-    // must not have touched cal-a either.
     assert_empty_pull_preserves_count(
         &store,
         now,
@@ -690,7 +684,6 @@ fn pull_events_outside_window_retained() {
         false,
         hist_start,
     );
-    // Place it in its own narrow window that won't overlap the pull window.
     store
         .replace_external_events_in_window(
             "cal-a",
@@ -700,8 +693,6 @@ fn pull_events_outside_window_retained() {
         )
         .expect("seed historical event");
 
-    // Pull returns zero events for cal-a (remote side is empty in this window).
-    // Verify it's there before and still present after — it's outside the pull window.
     assert_empty_pull_preserves_count(
         &store,
         now,

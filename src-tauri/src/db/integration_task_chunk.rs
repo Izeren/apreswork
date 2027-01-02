@@ -1,8 +1,6 @@
 // Copyright 2026 Aleksandr Iushmanov (@izeren)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Integration tests for `TaskStore` + `ChunkStore` cross-module interactions.
-//!
 //! These tests focus on scenarios that span both stores (e.g. cascade deletes,
 //! interleaved data across tasks, complex filter combinations) rather than
 //! duplicating basic CRUD already covered in `sqlite.rs`.
@@ -32,7 +30,8 @@ fn make_task(store: &SqliteStore) -> Task {
     }
 }
 
-/// Create a [`Task`] with `deadline` set, persisted to the store.
+/// Creates a task with `deadline` in `store`, and returns it. Panics when `store` has no default
+/// schedule or the insert fails.
 fn task_with_deadline(store: &SqliteStore, deadline: DateTime<Utc>) -> Task {
     let mut task = make_task(store);
     task.deadline = Some(deadline);
@@ -58,7 +57,9 @@ fn make_chunk(task_id: &str, start_hour: u32, end_hour: u32) -> Chunk {
     }
 }
 
-/// Create a [`RecurringTemplate`] using the store's trait method (proper FK).
+/// Builds an unsaved recurring template that starts now, lasts
+/// `FIXTURE_TEMPLATE_DURATION_MINUTES`, and uses the default schedule of `store`. Panics when
+/// `store` has no default schedule.
 fn make_template(store: &SqliteStore) -> RecurringTemplate {
     let schedule = store.get_default_schedule().expect("get default schedule");
     RecurringTemplate {
@@ -73,6 +74,8 @@ fn make_template(store: &SqliteStore) -> RecurringTemplate {
     }
 }
 
+/// The task has the deadline `fixture_deadline`. Panics when `store` has no default schedule or
+/// the insert fails.
 fn seed_task(store: &SqliteStore) -> Task {
     let task = make_task(store);
     store.create_task(&task).expect("create task");
@@ -151,7 +154,6 @@ fn delete_task_cascades_to_all_chunks_but_not_sibling_tasks() {
 
     store.delete_task(&task_a.id).expect("delete task_a");
 
-    // All of task_a's chunks should be gone via CASCADE.
     assert!(store.get_chunk(&c1.id).expect("get c1").is_none());
     assert!(store.get_chunk(&c2.id).expect("get c2").is_none());
     assert!(store.get_chunk(&c3.id).expect("get c3").is_none());
@@ -160,7 +162,6 @@ fn delete_task_cascades_to_all_chunks_but_not_sibling_tasks() {
         .expect("list")
         .is_empty());
 
-    // Sibling task's chunk must survive.
     assert!(store
         .get_chunk(&sibling_chunk.id)
         .expect("get sibling")
@@ -214,7 +215,6 @@ fn get_auto_chunks_and_fixed_completed_across_multiple_tasks() {
 fn filter_multiple_criteria_simultaneously() {
     let store = SqliteStore::new_in_memory();
 
-    // Task matching all criteria
     let mut matching = make_task(&store);
     matching.status = TaskStatus::Pending;
     matching.priority = Priority::High;
@@ -222,7 +222,6 @@ fn filter_multiple_criteria_simultaneously() {
     matching.labels = vec!["urgent".to_owned(), "frontend".to_owned()];
     store.create_task(&matching).expect("create matching");
 
-    // Same labels but wrong status
     let mut wrong_status = make_task(&store);
     wrong_status.status = TaskStatus::Completed;
     wrong_status.priority = Priority::High;
@@ -232,7 +231,6 @@ fn filter_multiple_criteria_simultaneously() {
         .create_task(&wrong_status)
         .expect("create wrong_status");
 
-    // Same status/priority but no matching label
     let mut wrong_label = make_task(&store);
     wrong_label.status = TaskStatus::Pending;
     wrong_label.priority = Priority::High;
@@ -240,7 +238,6 @@ fn filter_multiple_criteria_simultaneously() {
     wrong_label.labels = vec!["backend".to_owned()];
     store.create_task(&wrong_label).expect("create wrong_label");
 
-    // Same everything except priority
     let mut wrong_priority = make_task(&store);
     wrong_priority.status = TaskStatus::Pending;
     wrong_priority.priority = Priority::Low;
@@ -268,7 +265,6 @@ fn filter_deadline_range_combined() {
     let mid = task_with_deadline(&store, Utc.with_ymd_and_hms(2026, 3, 15, 0, 0, 0).unwrap());
     let _late = task_with_deadline(&store, Utc.with_ymd_and_hms(2026, 3, 30, 0, 0, 0).unwrap());
 
-    // Range: after March 5, before March 25 => only mid
     let filter = TaskFilter {
         deadline_after: Some(Utc.with_ymd_and_hms(2026, 3, 5, 0, 0, 0).unwrap()),
         deadline_before: Some(Utc.with_ymd_and_hms(2026, 3, 25, 0, 0, 0).unwrap()),
@@ -455,7 +451,6 @@ fn chunks_in_range_with_interleaved_tasks() {
     let ca2 = make_chunk(&task_a.id, 14, 15);
     store.create_chunk(&ca2).expect("create ca2");
 
-    // Query 10:00–12:00: should find ca and cb
     let range_10_12 = store
         .get_chunks_in_range(
             Utc.with_ymd_and_hms(2026, 3, 15, 10, 0, 0).unwrap(),
@@ -464,7 +459,6 @@ fn chunks_in_range_with_interleaved_tasks() {
         .expect("range 10-12");
     assert_eq!(range_10_12.len(), 2);
 
-    // Query 13:00–16:00: should find only ca2
     let range_13_16 = store
         .get_chunks_in_range(
             Utc.with_ymd_and_hms(2026, 3, 15, 13, 0, 0).unwrap(),
@@ -483,7 +477,7 @@ fn chunks_in_range_boundary_half_open_interval() {
     let chunk = make_chunk(&task.id, 10, 11);
     store.create_chunk(&chunk).expect("create chunk");
 
-    // Query exactly [11:00, 12:00) — chunk.end_time(11:00) > start(11:00) is false
+    // Intervals are half-open: a chunk ending at T does not overlap a query starting at T.
     let adjacent_after = store
         .get_chunks_in_range(
             Utc.with_ymd_and_hms(2026, 3, 15, 11, 0, 0).unwrap(),
@@ -495,7 +489,6 @@ fn chunks_in_range_boundary_half_open_interval() {
         "adjacent-after should not overlap"
     );
 
-    // Query exactly [9:00, 10:00) — chunk.start_time(10:00) < end(10:00) is false
     let adjacent_before = store
         .get_chunks_in_range(
             Utc.with_ymd_and_hms(2026, 3, 15, 9, 0, 0).unwrap(),
@@ -507,7 +500,6 @@ fn chunks_in_range_boundary_half_open_interval() {
         "adjacent-before should not overlap"
     );
 
-    // Query [10:30, 10:45) — entirely within chunk
     let inside = store
         .get_chunks_in_range(
             Utc.with_ymd_and_hms(2026, 3, 15, 10, 30, 0).unwrap(),

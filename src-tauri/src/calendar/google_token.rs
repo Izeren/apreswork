@@ -4,14 +4,14 @@
 //! Token persistence for the Google provider.
 //!
 //! Refresh tokens are stored in the OS keyring (Secret Service on Linux,
-//! Credential Manager on Windows) via [`KeyringStore`].
-//! Access tokens are memory-only and never written to disk by this code.
+//! Keychain on macOS, Credential Manager on Windows) via [`KeyringStore`].
+//! Access tokens are memory-only in production code. The test-only `TokenFile`
+//! is the one exception: it writes them to a test file.
 //! Token contents are NEVER logged or included in error messages.
 //!
 //! [`StoredToken`] is the transient token returned by the OAuth exchange worker
-//! (production code). [`TokenFile`] is the legacy on-disk persistence type,
-//! compiled only in test builds (`#[cfg(test)]`) to support `google_token`
-//! unit tests; production code uses [`KeyringStore`] exclusively.
+//! (production code). [`TokenFile`] is the legacy on-disk type that
+//! `google_token` unit tests use.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -34,8 +34,7 @@ pub(crate) const CLIENT_CREDS_KEY: &str = "google-client-creds";
 const UNIX_TOKEN_FILE_MODE: u32 = 0o600;
 
 /// Serialized as a JSON blob stored under the (service, username) keyring key.
-/// The `access_token` field from the legacy `google_auth.json` format is not
-/// present — access tokens are memory-only.
+/// The `access_token` field of the legacy `google_auth.json` format is absent.
 ///
 /// # Security
 ///
@@ -51,8 +50,7 @@ pub struct PersistedCredential {
 /// OS keyring handle for the Google refresh token.
 ///
 /// Production instances come from [`KeyringStore::for_token_path`]; test
-/// instances from [`KeyringStore::with_mock_entry`]. Both expose the same
-/// `load` / `save` / `delete` API.
+/// instances from [`KeyringStore::with_mock_entry`].
 #[derive(Clone)]
 pub struct KeyringStore {
     entry: Arc<keyring::Entry>,
@@ -62,6 +60,8 @@ pub struct KeyringStore {
 ///
 /// The profile id is the parent directory's basename, giving each profile its
 /// own keyring entry without threading the profile id through the call stack.
+/// A path with no parent basename, or with one that is not UTF-8, uses the
+/// profile id `default`.
 /// **This is the single key-derivation policy — all call sites must use it.**
 pub(crate) fn keyring_key(path: &Path) -> (String, String) {
     let profile_id = path
@@ -80,8 +80,7 @@ pub(crate) fn keyring_key(path: &Path) -> (String, String) {
 /// User-actionable message for a [`keyring::Error`].
 ///
 /// The underlying OS error is discarded — it can contain storage-layer details
-/// that might reveal credential context in adversarial scenarios. Only the
-/// actionable guidance is returned.
+/// that might reveal credential context in adversarial scenarios.
 fn keyring_error_message(err: &keyring::Error) -> String {
     match err {
         keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_) => {
@@ -101,13 +100,10 @@ pub(crate) fn map_keyring_error(err: &keyring::Error) -> AppError {
 
 /// Load and deserialize a blob from the OS keyring entry.
 ///
-/// Returns `Ok(None)` when the entry does not exist yet.
-///
-/// # Errors
-///
-/// Returns [`AppError::CalendarSync`] when the keyring is unavailable or the
-/// stored blob cannot be deserialized. The raw blob is never included in the
-/// error message.
+/// Returns `Ok(None)` when the entry does not exist yet. Returns
+/// [`AppError::CalendarSync`] when the keyring is unavailable, or with the text
+/// `corrupt_msg` when the stored blob cannot be deserialized. The raw blob is
+/// never included in the error message.
 pub(crate) fn load_blob<T: DeserializeOwned>(
     entry: &keyring::Entry,
     corrupt_msg: &str,
@@ -124,9 +120,8 @@ pub(crate) fn load_blob<T: DeserializeOwned>(
 
 /// Serialize a value and write it to the OS keyring entry.
 ///
-/// # Errors
-///
-/// Returns [`AppError::CalendarSync`] when the keyring is unavailable.
+/// Returns [`AppError::CalendarSync`] when the keyring is unavailable, or with
+/// the text `serialize_err_msg` when `data` cannot be serialized.
 pub(crate) fn save_blob<T: Serialize>(
     entry: &keyring::Entry,
     data: &T,
@@ -180,13 +175,12 @@ impl KeyringStore {
 
     /// # Errors
     ///
-    /// Returns [`AppError::CalendarSync`] when the keyring is unavailable.
+    /// Returns [`AppError::CalendarSync`] when the keyring is unavailable or the
+    /// credential cannot be serialized.
     pub fn save(&self, cred: &PersistedCredential) -> Result<(), AppError> {
         save_blob(&self.entry, cred, "cannot serialize credential")
     }
 
-    /// Delete the stored credential.
-    ///
     /// Idempotent: returns `Ok(())` when no credential exists.
     ///
     /// # Errors
@@ -203,9 +197,6 @@ impl KeyringStore {
 /// A single app-wide entry stores `client_id` and `client_secret` as a JSON
 /// blob. Profile-scoped entries are not used because client credentials are
 /// shared across all profiles.
-///
-/// Production instances come from [`ClientCredentialStore::new`]; test
-/// instances from [`ClientCredentialStore::with_mock_entry`].
 ///
 /// The typed `load` and `save` methods live in `calendar::google_client_creds`
 /// to stay within the per-file line limit without creating a circular import.
@@ -248,7 +239,6 @@ pub struct StoredToken {
     pub expires_at: DateTime<Utc>,
 }
 
-/// Legacy format (test-only).
 #[cfg(test)]
 #[derive(Clone)]
 pub struct TokenFile {
@@ -267,8 +257,9 @@ impl TokenFile {
     /// # Errors
     ///
     /// Returns [`AppError::CalendarSync`] when the file exists but cannot be
-    /// read or contains invalid JSON. The error message contains only path and
-    /// kind context — no token content is ever included.
+    /// read or contains invalid JSON. The error message for invalid JSON gives
+    /// the path. The error message for a read failure gives the path and the
+    /// error kind. No token content is included.
     pub fn load(&self) -> Result<Option<StoredToken>, AppError> {
         match std::fs::read_to_string(&self.path) {
             Ok(contents) => serde_json::from_str::<StoredToken>(&contents)
@@ -289,24 +280,23 @@ impl TokenFile {
         }
     }
 
-    /// Persist `token` to disk.
+    /// Writes `token` to the token file.
     ///
-    /// On unix, the file is opened with mode `0600` at open time (before any
-    /// content is written) via [`OpenOptionsExt::mode`]. On non-unix platforms
-    /// a plain create is used (per-user `%APPDATA%` ACLs protect the directory,
-    /// per DESIGN.md §8.3).
+    /// On unix, a new file is created with mode `UNIX_TOKEN_FILE_MODE` at open
+    /// time, and an existing file keeps its mode. On non-unix platforms a plain
+    /// create is used (per-user `%APPDATA%` ACLs protect the directory, per
+    /// DESIGN.md §8.3).
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::CalendarSync`] on write failure (path + kind only).
+    /// Returns [`AppError::CalendarSync`] when the token cannot be serialized or
+    /// the write fails (a write failure gives the path and the kind only).
     pub fn save(&self, token: &StoredToken) -> Result<(), AppError> {
         let contents = serde_json::to_string(token)
             .map_err(|e| AppError::CalendarSync(format!("cannot serialize token: {e}")))?;
         self.write_contents(contents.as_bytes())
     }
 
-    /// Delete the token file.
-    ///
     /// Idempotent: returns `Ok(())` when the file does not exist.
     ///
     /// # Errors
@@ -325,6 +315,10 @@ impl TokenFile {
         }
     }
 
+    /// Replaces the contents of the token file with `data`. A new file gets mode
+    /// `UNIX_TOKEN_FILE_MODE`, and an existing file keeps its mode. The mode is
+    /// set at open time, because a later chmod leaves a moment with the default
+    /// mode. Returns [`AppError::CalendarSync`] when the open or the write fails.
     #[cfg(unix)]
     fn write_contents(&self, data: &[u8]) -> Result<(), AppError> {
         use std::io::Write as _;
@@ -333,8 +327,6 @@ impl TokenFile {
             .write(true)
             .create(true)
             .truncate(true)
-            // Mode is set at open time — before any content is written — per
-            // the plan requirement (never chmod after).
             .mode(UNIX_TOKEN_FILE_MODE)
             .open(&self.path)
             .map_err(|e| {
@@ -353,6 +345,8 @@ impl TokenFile {
         })
     }
 
+    /// Replaces the contents of the token file with `data`. Returns
+    /// [`AppError::CalendarSync`] when the write fails.
     #[cfg(not(unix))]
     fn write_contents(&self, data: &[u8]) -> Result<(), AppError> {
         std::fs::write(&self.path, data).map_err(|e| {
@@ -421,9 +415,6 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Build a [`keyring::Entry`] backed by a [`keyring::mock::MockCredential`].
-    ///
-    /// Shared by `google_token` tests and `google` tests.
     pub(crate) fn make_mock_entry() -> Arc<keyring::Entry> {
         Arc::new(keyring::Entry::new_with_credential(Box::new(
             keyring::mock::MockCredential::default(),
@@ -614,6 +605,7 @@ mod tests {
         assert!(matches!(err, AppError::CalendarSync(_)));
     }
 
+    /// Fixture token with an access token, a refresh token, and a fixed expiry.
     fn sample_token() -> StoredToken {
         StoredToken {
             access_token: "at-test".to_owned(),
@@ -671,7 +663,6 @@ mod tests {
         tf.save(&sample_token()).expect("save");
         tf.delete().expect("first delete");
         tf.delete().expect("second delete — must be idempotent");
-        // Also test on a file that was never created.
         let tf2 = TokenFile::new(dir.path().join("never_created.json"));
         tf2.delete().expect("delete of non-existent file");
     }
@@ -715,8 +706,8 @@ mod tests {
 
     #[test]
     fn load_non_notfound_error_returns_err() {
-        // A directory at the token path makes read_to_string return EISDIR
-        // (not NotFound), exercising the fallthrough Err branch.
+        // A directory at the token path makes read_to_string fail with a kind
+        // other than NotFound, exercising the fallthrough Err branch.
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("dir_not_a_file");
         std::fs::create_dir(&path).expect("create dir");
@@ -727,8 +718,8 @@ mod tests {
 
     #[test]
     fn delete_non_notfound_error_returns_err() {
-        // A non-empty directory at the token path makes remove_file return
-        // EISDIR (not NotFound), exercising the fallthrough Err branch.
+        // A directory at the token path makes remove_file fail with a
+        // kind other than NotFound (EISDIR on Linux, EPERM on macOS).
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("dir_not_a_file");
         std::fs::create_dir(&path).expect("create dir");

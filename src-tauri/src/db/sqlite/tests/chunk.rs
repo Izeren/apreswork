@@ -151,9 +151,8 @@ fn get_chunks_in_range_cases(start_offset: i64, end_offset: i64, expected_count:
     assert_eq!(result.len(), expected_count);
 }
 
-/// Seed the four `is_fixed` × `completed` chunk variants shared by the
-/// auto-chunks and fixed-or-completed query tests: plain auto, fixed-only,
-/// completed-only, and fixed+completed. Returns them in seed order.
+/// Seeds the store with four chunks and returns them as (auto, fixed, completed, fixed and
+/// completed), in that order. Panics when a chunk cannot be created.
 fn seed_chunk_variants(store: &SqliteStore) -> (Chunk, Chunk, Chunk, Chunk) {
     let auto_chunk = make_test_chunk(store);
     store.create_chunk(&auto_chunk).expect("create auto");
@@ -231,6 +230,8 @@ fn make_chunk_for_task(task_id: &str) -> Chunk {
     }
 }
 
+/// Agenda items in the fixture window, which starts at `fixture_base()` and lasts
+/// `FIXTURE_AGENDA_WINDOW_MINUTES`. Panics when the agenda query fails.
 fn agenda_for_fixture_day(store: &SqliteStore) -> Vec<AgendaItem> {
     let base = fixture_base();
     store

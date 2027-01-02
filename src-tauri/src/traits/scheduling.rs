@@ -2,11 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Scheduling trait interface.
-//!
-//! Defines the pure algorithmic contract for the scheduling engine. The
-//! [`Scheduler`] trait accepts a self-contained [`ScheduleInput`] and returns
-//! a [`ScheduleResult`] with placed [`Chunk`]s and any [`ScheduleWarning`]s.
-//! All domain-specific types used by the trait are defined in this module.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -72,19 +67,12 @@ pub struct ScheduleInput {
 
 /// Pure scheduling algorithm contract.
 ///
-/// Implementations must be stateless with respect to scheduling decisions —
-/// all input is provided via [`ScheduleInput`] and all output is returned in
-/// [`ScheduleResult`]. Implementations must be `Send + Sync` so they can be
-/// held in Tauri shared state.
+/// Implementations must be stateless with respect to scheduling decisions, and must be
+/// `Send + Sync` so they can be held in Tauri shared state.
 ///
-/// # Errors
-///
-/// Returns [`AppError::Internal`] if the algorithm encounters an irrecoverable
-/// internal inconsistency. Soft failures (deadline violations, unschedulable
-/// tasks) are reported as [`ScheduleWarning`]s in the result, not as errors.
+/// Soft failures (deadline violations, unschedulable tasks) are reported as
+/// [`ScheduleWarning`]s in the result, not as errors.
 pub trait Scheduler: Send + Sync {
-    /// Run the scheduling algorithm over the given input.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Internal`] on irrecoverable algorithmic failure.
@@ -99,9 +87,9 @@ pub trait Scheduler: Send + Sync {
 /// this function — the cascade's convergence argument depends on the two
 /// sorts agreeing (a processed task can only displace unprocessed tasks).
 ///
-/// `remaining` maps a task id to its remaining unscheduled minutes
-/// (duration − logged − fixed, floored at 0), which each pipeline computes
-/// from its own view of the fixed chunks.
+/// `remaining` maps a task id to its remaining unscheduled minutes, as
+/// computed by `remaining_minutes` from the pipeline's own view of the fixed
+/// chunks.
 #[must_use]
 pub fn scheduling_order(a: &Task, b: &Task, remaining: impl Fn(&str) -> i64) -> std::cmp::Ordering {
     b.priority
@@ -112,7 +100,7 @@ pub fn scheduling_order(a: &Task, b: &Task, remaining: impl Fn(&str) -> i64) -> 
 }
 
 /// Compare two optional deadlines: `Some(earlier)` < `Some(later)`, `None`
-/// sorts last (greatest).
+/// sorts last (greatest), and two `None` values compare equal.
 fn cmp_deadline_option(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> std::cmp::Ordering {
     match (a, b) {
         (Some(da), Some(db)) => da.cmp(&db),
@@ -142,7 +130,6 @@ mod tests {
         t
     }
 
-    /// A `remaining` lookup where every task has the same remaining minutes.
     fn flat_remaining(_: &str) -> i64 {
         60
     }
@@ -221,9 +208,8 @@ mod tests {
             scheduling_order(a, b, |id| remaining_by_task.get(id).copied().unwrap_or(60))
         });
         let order: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
-        // t1: highest priority. t2/t3: deadline order. t4/t5: no deadline,
-        // equal remaining, title order. t6: lowest priority despite the
-        // earliest deadline and smallest remaining.
+        // t6 sorts last despite the earliest deadline and smallest remaining:
+        // priority wins over every later key.
         assert_eq!(order, vec!["t1", "t2", "t3", "t5", "t4", "t6"]);
     }
 }

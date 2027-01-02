@@ -45,6 +45,10 @@ fn test_provider(keyring: KeyringStore, token_url: &str) -> GoogleCalendarSync {
     test_provider_with_timeout(keyring, token_url, AUTH_TIMEOUT_DEFAULT)
 }
 
+/// Builds a provider with the mock keyring, the test credentials, and `auth_timeout`.
+///
+/// Only `token_url` can be a live endpoint. The auth and API URLs are unreachable
+/// placeholders.
 fn test_provider_with_timeout(
     keyring: KeyringStore,
     token_url: &str,
@@ -69,11 +73,8 @@ fn test_provider_with_empty_ok_mock() -> (KeyringStore, GoogleCalendarSync) {
     (keyring, provider)
 }
 
-/// Returns a keyring and provider pointing at an unreachable endpoint (port 1).
-///
-/// Use when the test never triggers a network call — disconnect semantics, cache
-/// hits, auth-status reads, or calls that are expected to return a `CalendarSync`
-/// error without any HTTP round-trip.
+/// Returns a keyring and a provider whose URLs point at `UNREACHABLE_PORT`, so a
+/// request that goes out fails with a connect error.
 fn dead_provider() -> (KeyringStore, GoogleCalendarSync) {
     let keyring = mock_keyring();
     let provider = test_provider(keyring.clone(), "http://127.0.0.1:1/token");
@@ -93,15 +94,22 @@ fn future_expiry() -> DateTime<Utc> {
     crate::test_support::test_now() + chrono::Duration::hours(2)
 }
 
+/// Returns midnight UTC on 1 January of `YEAR_FAR_FUTURE`.
+///
+/// Panics when that date does not exist.
 fn far_future() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(YEAR_FAR_FUTURE, 1, 1, 0, 0, 0)
         .single()
         .expect("far future")
 }
 
-/// The response body has a configurable `access_token` value so each test can assert
-/// a distinct token, while the common fields (`refresh_token`, `expires_in`, `token_type`)
-/// avoid repeated inline JSON literals.
+/// Returns a provider whose token endpoint answers one refresh with `access_token`,
+/// and the join handle of that endpoint. The handle yields the request body, or
+/// `None`.
+/// Starts a loopback listener thread that serves that one response.
+///
+/// The common fields (`refresh_token`, `expires_in`, `token_type`) are fixed, so each test only
+/// sets the access token and the repeated inline JSON literals are avoided.
 fn provider_with_refresh_mock(
     keyring: KeyringStore,
     access_token: &str,
@@ -114,6 +122,10 @@ fn provider_with_refresh_mock(
     (provider, mock_handle)
 }
 
+/// Asserts that `access_token` fails with `AppError::CalendarSync` and that the
+/// message contains `needle`.
+///
+/// Panics on success, on another error variant, or when the message lacks `needle`.
 fn assert_calendar_sync_error(provider: &GoogleCalendarSync, needle: &str) {
     let err = provider
         .access_token(crate::test_support::test_now(), false)
@@ -178,6 +190,11 @@ fn mock_token_endpoint(
     (url, handle)
 }
 
+/// Reads the `state` parameter and the port of the `redirect_uri` parameter from a
+/// consent URL, and returns both.
+///
+/// Panics when the consent URL does not parse, when the `redirect_uri` does not parse, when either
+/// value is missing, or when the redirect has no port.
 fn extract_state_and_port(consent_url: &str) -> (String, u16) {
     let parsed = Url::parse(consent_url).expect("parse consent URL");
     let mut state = String::new();
@@ -200,6 +217,13 @@ fn extract_state_and_port(consent_url: &str) -> (String, u16) {
     (state, port)
 }
 
+/// Sends a `GET` request with `query` to the loopback listener on `port` and returns
+/// the raw response text.
+///
+/// Reads one chunk of at most `HTTP_RESPONSE_BUFFER` bytes, so a longer response is
+/// cut. Invalid UTF-8 is replaced.
+///
+/// Panics when the connect, the write, or the read fails.
 fn send_redirect(port: u16, query: &str) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to loopback listener");
     let request = format!("GET /?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
@@ -211,6 +235,10 @@ fn send_redirect(port: u16, query: &str) -> String {
     String::from_utf8_lossy(&buf[..n]).to_string()
 }
 
+/// Waits up to `max_wait` for the auth status to change and returns the status.
+///
+/// Returns `AuthStatus::Pending` when no change comes before `max_wait` elapses.
+/// The wait starts at `test_instant_now()`.
 fn wait_for_status_change(provider: &GoogleCalendarSync, max_wait: Duration) -> AuthStatus {
     provider.wait_status_change(max_wait)
 }
@@ -225,6 +253,11 @@ fn begin_auth_and_extract(provider: &GoogleCalendarSync) -> (String, u16) {
     extract_state_and_port(&consent_url)
 }
 
+/// Starts an auth flow, sends a mock redirect with its state, and asserts
+/// `NotConnected` after the status change, with `msg` as the failure text.
+///
+/// Panics when the flow cannot start, when the consent URL lacks `state` or the
+/// redirect port, and when the status differs.
 fn run_exchange_assert_not_connected(provider: &GoogleCalendarSync, msg: &str) {
     let (state, port) = begin_auth_and_extract(provider);
     let redirect_query = format!("state={state}&code={MOCK_REDIRECT_CODE}");
@@ -345,13 +378,11 @@ fn happy_path_connects_and_saves_token() {
         "expected Connected after happy path"
     );
 
-    // Refresh token must be persisted in the keyring (no token file).
     let stored = keyring.load().expect("load").expect("Some");
     assert_eq!(stored.refresh_token.as_deref(), Some("rt-1"));
 
-    // Access token must be in the in-memory cache (not in the keyring).
     // cached_access_token() bypasses the expiry check: the exchange worker
-    // uses Utc::now() for expires_at, which predates test_now() (2030).
+    // uses Utc::now() for expires_at, which predates test_now().
     assert_eq!(
         provider.cached_access_token().as_deref(),
         Some("at-1"),
@@ -725,8 +756,7 @@ fn exchange_code_failure_leaves_not_connected() {
 
 #[test]
 fn exchange_success_but_save_fails_leaves_not_connected() {
-    // Token exchange succeeds but the keyring save fails, exercising
-    // the log::warn branch in finish_flow.
+    // Exercises the log::warn branch in finish_flow.
     let keyring = KeyringStore::with_mock_entry(fail_entry(false, true, false));
 
     let mock_body = mock_token_body();

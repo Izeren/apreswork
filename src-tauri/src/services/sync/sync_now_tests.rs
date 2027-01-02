@@ -29,6 +29,7 @@ fn call_sync_now(
     sync_now(store.as_ref(), sync, &scheduler, &trigger, now)
 }
 
+/// Runs `sync_now` and panics when it fails or when the push leg reports any pushed item.
 fn run_sync_now_ok_no_push(store: &Arc<SqliteStore>, sync: &MockCalendarSync, now: DateTime<Utc>) {
     let result = call_sync_now(store, sync, now);
     assert!(result.is_ok(), "sync_now must succeed: {result:?}");
@@ -39,6 +40,9 @@ fn run_sync_now_ok_no_push(store: &Arc<SqliteStore>, sync: &MockCalendarSync, no
     );
 }
 
+/// Runs `sync_now` and returns the recorded `last_sync_error` text. Panics when `sync_now` does
+/// not fail with `AppError::CalendarSync`, when a success timestamp is stored, or when no error
+/// is recorded.
 fn assert_sync_now_records_error(
     store: &Arc<SqliteStore>,
     sync: &MockCalendarSync,
@@ -92,9 +96,8 @@ fn sync_now_pulls_pushes_and_records_bookkeeping() {
     assert_eq!(status.last_sync_error, None);
 }
 
-// Either leg of the cycle failing must surface the cause and leave no success
-// timestamp. A blank `pull_calendar_ids` parses to an empty selection exactly like
-// an unset one, so the ensure-calendar row needs no separate setup path.
+// A blank `pull_calendar_ids` parses to an empty selection exactly like an unset
+// one, so the ensure-calendar row needs no separate setup path.
 #[test_case(
     "",
     &MockCalendarSync::new(true, HashMap::new()).with_ensure_calendar_error(),
@@ -124,9 +127,7 @@ fn sync_now_error_records_last_sync_error(
     );
 }
 
-/// Provider unavailable: `sync_now` still succeeds (reschedule-only, matching
-/// pull semantics) but bookkeeping is untouched — "last sync" means last
-/// provider sync, not last local reschedule.
+/// "Last sync" means last provider sync, not last local reschedule.
 #[test]
 fn sync_now_unavailable_skips_bookkeeping() {
     let store = Arc::new(test_store());

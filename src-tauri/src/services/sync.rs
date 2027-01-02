@@ -25,9 +25,7 @@ use crate::traits::storage::Store;
 /// `chunk_sync_state` + `external_events` are cleared. Remote data is never
 /// touched.
 ///
-/// The provider disconnect runs FIRST (outside the transaction). If it fails
-/// the function returns the error immediately and the DB rows are left intact.
-/// The caller can retry.
+/// The provider disconnect runs FIRST (outside the transaction).
 ///
 /// # Errors
 ///
@@ -44,13 +42,9 @@ pub fn disconnect_provider(store: &dyn Store, sync: &dyn CalendarSync) -> Result
     })
 }
 
-/// Parse the `pull_calendar_ids` config value into a list of calendar IDs.
+/// Parse the `KEY_PULL_CALENDAR_IDS` config value into a list of calendar IDs.
 ///
-/// - `None` or blank/whitespace-only → `Ok(vec![])`
-/// - Valid JSON array of strings → `Ok(ids)`
-/// - Otherwise → `Err(AppError::Validation(...))`
-///
-/// # Errors
+/// `None` or blank text gives an empty list.
 ///
 /// Returns [`AppError::Validation`] if the value is not a JSON array of strings.
 pub(crate) fn parse_pull_calendar_ids(raw: Option<&str>) -> Result<Vec<String>, AppError> {
@@ -66,13 +60,8 @@ pub(crate) fn parse_pull_calendar_ids(raw: Option<&str>) -> Result<Vec<String>, 
     })
 }
 
-/// Read the Settings calendar picker selection.
-///
-/// Parses the `pull_calendar_ids` config key (a JSON array of strings). An
-/// unset or blank key is treated as an empty selection — no Validation error.
-///
 /// This is the single authoritative read-side of the picker; all callers must
-/// use this function rather than reading `pull_calendar_ids` directly so the
+/// use this function rather than reading `KEY_PULL_CALENDAR_IDS` directly so the
 /// parse logic has one definition.
 ///
 /// # Errors
@@ -86,20 +75,14 @@ pub fn get_pull_calendars(store: &dyn Store) -> Result<Vec<String>, AppError> {
     parse_pull_calendar_ids(raw.as_deref())
 }
 
-/// Persist the Settings calendar picker selection.
-///
-/// Validates that every id is non-blank after trim (trust-boundary check —
-/// input arrives over IPC). IDs are trimmed and deduplicated preserving
-/// first-seen order before persisting as a JSON array.
+/// Stores the ids as a JSON array. Each id is trimmed, and a repeated id is kept once.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Validation`] if any calendar id is blank after trim.
-/// Returns [`AppError::Internal`] if JSON serialization fails (practically
-/// unreachable; `Vec<String>` always serialises).
-/// Returns [`AppError::Database`] on storage failure.
+/// Returns [`AppError::Validation`] if any calendar id is blank after trim,
+/// [`AppError::Internal`] if JSON serialization fails (practically unreachable; `Vec<String>`
+/// always serialises), and [`AppError::Database`] on storage failure.
 pub fn set_pull_calendars(store: &dyn Store, ids: &[String]) -> Result<(), AppError> {
-    // Validate and trim every id before writing (trust-boundary check).
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut deduped: Vec<String> = Vec::with_capacity(ids.len());
     for raw_id in ids {
@@ -120,13 +103,10 @@ pub fn set_pull_calendars(store: &dyn Store, ids: &[String]) -> Result<(), AppEr
     store.set_config_value("pull_calendar_ids", &json)
 }
 
-/// Map a provider [`ExternalEvent`] into a storable [`ExternalEventRecord`],
-/// stamping a fresh surrogate id and `updated_at = now`.
-///
-/// Shared by the mirror pull and the user-event write-through so both build
-/// records identically. The surrogate `id` is discarded on an upsert conflict
-/// (the store preserves the existing row id), so a fresh uuid here is harmless
-/// for an event already mirrored.
+/// Builds the mirror record of a provider event, shared by the mirror pull and the user-event
+/// write-through so both build records identically. The `id` is a new `UUIDv7` made from `now`, not
+/// the stored row id. A timestamp before the Unix epoch gives the id no
+/// whole seconds and keeps its fraction.
 fn external_event_to_record(event: ExternalEvent, now: DateTime<Utc>) -> ExternalEventRecord {
     ExternalEventRecord {
         id: uuid::Uuid::now_v7().to_string(),
@@ -145,19 +125,23 @@ fn external_event_to_record(event: ExternalEvent, now: DateTime<Utc>) -> Externa
 
 /// Refresh the local `external_events` mirror from the provider.
 ///
-/// Cleans up rows for calendars that are no longer selected, then for each
-/// selected calendar fetches events in `[now - 7 days, horizon_end)` and
-/// calls `replace_external_events_in_window` so deletions and updates are
-/// applied atomically per calendar. Rows outside the window are retained.
+/// Deletions and updates apply atomically per calendar. Rows outside the pull
+/// window are retained for selected calendars.
 ///
-/// Returns `Ok(())` immediately if the provider is unavailable or no calendars
-/// are selected — the scheduler proceeds with whatever is already mirrored.
+/// Returns early when the provider is unavailable. Deletes the mirror rows of calendars that are
+/// no longer selected, which is every row when no calendar is selected.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Validation`] if `pull_calendar_ids` is malformed.
+/// Returns [`AppError::Validation`] if the stored `KEY_PULL_CALENDAR_IDS` is malformed while the
+/// provider is available.
 /// Returns [`AppError::Database`] on storage failure.
 /// Returns [`AppError::CalendarSync`] if any `list_events` call fails.
+///
+/// # Panics
+///
+/// Panics when the provider is available and the stored `planning_horizon_days` puts the horizon
+/// out of the range of `DateTime<Utc>`.
 pub fn pull_external_events(
     store: &dyn Store,
     sync: &dyn CalendarSync,
@@ -172,7 +156,7 @@ pub fn pull_external_events(
         return Ok(());
     }
 
-    // TODO(atomicity): wrap in with_tx once cross-method support exists.
+    // TODO(atomicity): cross-method transaction is missing; see commit_external_event_change.
     let mirrored_calendar_ids = store.get_mirrored_calendar_ids()?;
     for deselected_id in mirrored_calendar_ids.iter().filter(|id| !ids.contains(id)) {
         store.delete_external_events_for_calendar(deselected_id)?;
@@ -200,20 +184,23 @@ pub fn pull_external_events(
     Ok(())
 }
 
-/// Pull external events then run a full reschedule.
-///
-/// The pull runs outside any guard (network; must not hold a mutex across I/O).
-/// The mutation guard is held only around the reschedule itself, matching the
-/// `trigger_reschedule` pattern.
-///
-/// The reschedule runs even when the pull is a no-op (provider unavailable or
-/// no calendars selected) so that any existing mirror data is incorporated.
+/// Refreshes the external-event mirror and reschedules. The reschedule holds the trigger's
+/// mutation guard, and the pull does not. The reschedule runs even when the pull reads no events
+/// (provider unavailable or no calendars selected) so that any existing mirror data is
+/// incorporated.
 ///
 /// # Errors
 ///
+/// Returns [`AppError::Validation`] if the stored `KEY_PULL_CALENDAR_IDS` is malformed while the
+/// provider is available.
 /// Returns [`AppError::CalendarSync`] if the pull fails.
 /// Returns [`AppError::Database`] or [`AppError::Internal`] on scheduling or
 /// lock failure.
+///
+/// # Panics
+///
+/// Panics when the stored `planning_horizon_days` puts the horizon out of the range of
+/// `DateTime<Utc>`.
 pub fn pull_and_reschedule(
     store: &dyn Store,
     sync: &dyn CalendarSync,
@@ -226,7 +213,9 @@ pub fn pull_and_reschedule(
     crate::services::scheduling::reschedule(store, scheduler, now)
 }
 
-/// Reject a blank identifier arriving over the IPC/REST trust boundary.
+/// Reject a blank value, such as a calendar id or an event title, arriving over the IPC/REST trust
+/// boundary. Gives `AppError::Validation` when `value` is blank after trim; `field` names the value
+/// in the message.
 fn require_non_blank(value: &str, field: &str) -> Result<(), AppError> {
     if value.trim().is_empty() {
         return Err(AppError::Validation(format!("{field} must not be empty")));
@@ -247,13 +236,11 @@ fn validate_user_event_payload(payload: &UserEventPayload) -> Result<(), AppErro
     Ok(())
 }
 
-/// Apply a local mirror mutation and full-reschedule under the mutation guard.
-///
 /// The provider write must already have completed OUTSIDE the guard (network
-/// I/O must never be held across the mutation lock). This holds the guard across
-/// the fast local mirror write and the reschedule so no other mutation
-/// interleaves between them — the single definition of the "a user event
-/// changed ⇒ full reschedule" policy.
+/// I/O must never be held across the mutation lock).
+///
+/// Holds the mutation guard, applies `mirror_op`, then reschedules.
+/// Propagates the errors of `mutation_guard`, `mirror_op`, and `scheduling::reschedule`.
 fn commit_external_event_change(
     store: &dyn Store,
     scheduler: &dyn Scheduler,
@@ -270,13 +257,10 @@ fn commit_external_event_change(
     Ok(())
 }
 
-/// Create a user-owned calendar event, write it through to the provider, mirror
-/// it locally, and reschedule.
+/// Write-through model: the provider is the source of truth.
 ///
-/// Write-through model: the provider is the source of truth. The event is
-/// created remotely FIRST (no lock); on success the returned event is mirrored
-/// into `external_events` and a full reschedule runs so chunks move around the
-/// new busy block. The mirrored [`ExternalEventRecord`] is returned.
+/// Creates the event at the provider first, then upserts the mirror row and reschedules.
+/// Gives the mirror record built from the provider event, with a new `UUIDv7` id.
 ///
 /// # Errors
 ///
@@ -306,12 +290,9 @@ pub fn create_user_event(
     Ok(record)
 }
 
-/// Update a user-owned calendar event's time/content, write through, re-mirror,
-/// and reschedule.
+/// Updates the event at the provider, then the mirror row, then reschedules.
 ///
-/// The event must already exist in the local mirror (defensive trust-boundary
-/// check — the id arrives over IPC/REST); an unknown id yields
-/// [`AppError::NotFound`] before any provider call.
+/// The returned record has the id of the mirrored row.
 ///
 /// # Errors
 ///
@@ -323,7 +304,7 @@ pub fn create_user_event(
 /// scheduling, or lock failure.
 // Every argument is essential: the reschedule context (store/sync/scheduler/
 // trigger, mirroring `pull_and_reschedule`), the event target (calendar_id +
-// event_id), the new payload, and the injected clock. A context struct would
+// event_id), the new payload, and the time `now`. A context struct would
 // diverge from the sibling sync signatures for no real gain.
 #[allow(clippy::too_many_arguments)]
 pub fn update_user_event(
@@ -363,13 +344,10 @@ pub fn update_user_event(
     Ok(record)
 }
 
-/// Delete a user-owned calendar event, remove it from the mirror, and reschedule.
-///
-/// The event must already exist in the local mirror (defensive trust-boundary
-/// check); an unknown id yields [`AppError::NotFound`] before any provider call.
 /// The provider delete is idempotent, so a remote-side already-deleted event is
-/// still a success there — this guard is purely about not acting on ids we never
-/// mirrored.
+/// still a success.
+///
+/// Deletes the event at the provider, then the mirror row, then reschedules.
 ///
 /// # Errors
 ///
@@ -409,10 +387,9 @@ pub fn delete_user_event(
     Ok(())
 }
 
-/// Build the event description for one chunk of a task.
-///
-/// Single chunk: `"Après Work\n\n{description}"` (or just `"Après Work"`).
-/// Multi-chunk: `"Part N of M — Après Work\n\n{description}"` (or just the header).
+/// Builds the event description for one chunk of `total` chunks. `chunk_index` is zero-based; the
+/// part marker shows `chunk_index + 1`. A task with one chunk has no part marker. A blank task
+/// description is left out.
 fn make_chunk_description(
     task: &crate::domain::models::Task,
     chunk_index: usize,
@@ -431,6 +408,8 @@ fn make_chunk_description(
     }
 }
 
+/// Position of `chunk_id` in `sorted_task_chunks`, which must be sorted by start time, or the
+/// first index when the id is not there.
 fn chunk_index_in_task(
     chunk_id: &str,
     sorted_task_chunks: &[crate::domain::models::Chunk],
@@ -478,8 +457,8 @@ fn validate_remote_move(new_end: DateTime<Utc>, task: &crate::domain::models::Ta
     task.deadline.is_none_or(|dl| new_end <= dl)
 }
 
-/// Persist a `calendar_id` into the singleton `google_auth` row, preserving
-/// `connected_at` from the existing row.
+/// Keeps the `connected_at` that is already stored.
+/// Propagates the errors of `get_google_auth` and `set_google_auth`.
 fn store_calendar_id(store: &dyn Store, calendar_id: &str) -> Result<(), AppError> {
     let connected_at = store.get_google_auth()?.and_then(|a| a.connected_at);
     store.set_google_auth(&GoogleAuthState {
@@ -507,37 +486,39 @@ pub struct PushCounts {
     pub deleted: usize,
 }
 
-/// Push-sync outstanding chunk changes to the dedicated "Après Work" calendar.
+/// Push-sync outstanding chunk changes to the dedicated app calendar.
 ///
-/// Three-way merge: local state vs. remote state vs. the last-synced base.
-/// Time comparisons happen at the provider's whole-second precision
-/// ([`times_match`]).
+/// Three-way merge: local state vs. remote state vs. the last-synced base. A chunk whose remote
+/// event is gone is deleted locally. A remote move of an unchanged chunk is accepted, and the
+/// chunk is pinned (`is_fixed`). A remote move past the task deadline is reverted to the local
+/// time. When both sides changed a chunk, the local value wins.
 ///
-/// # Algorithm (v1 — sequential, no batch)
+/// The provider calls run with no guard held.
+/// When no calendar id is stored, or the stored id is blank after trim, ensures that the app
+/// calendar exists at the provider and stores its id.
+/// Deletes the provider events that have no sync base, and skips a chunk whose task row is gone.
 ///
-/// 1. **Fetch** (no lock): list remote events on the app calendar in `[now, horizon)`.
-/// 2. **Merge + local apply** (mutation guard + `with_tx`): compute sync ops,
-///    accept/reject remote moves, delete locally any chunks the remote deleted.
-/// 3. **Push** (no lock): execute computed ops on the provider.
-/// 4. **Record bases** (mutation guard + `with_tx`): upsert `chunk_sync_state` rows
-///    for successful creates/updates; handle accepted remote moves.
-/// 5. **Reschedule** (mutation guard): incremental reschedule for tasks whose
-///    chunks were affected by remote changes.
-///
-/// Returns the pushed-op counts; zero counts (immediately) when the provider
-/// is unavailable.
+/// Gives `PushCounts::default()` and makes no provider call when the provider is unavailable.
+/// Writes the chunk sync bases and reschedules the tasks whose chunks were deleted
+/// remotely or whose remote move was accepted.
+/// The push records no new sync base for a pushed chunk that changes during it, so the next cycle
+/// reconciles that chunk.
 ///
 /// # Errors
 ///
 /// Returns [`AppError::CalendarSync`] on provider errors or if the mass-delete
-/// guard triggers. Returns [`AppError::Database`] on storage failures.
-// The four-phase sync algorithm is intentionally kept in one function so the
+/// guard triggers. Returns [`AppError::Database`] or [`AppError::Internal`] on storage,
+/// scheduling, or lock failure.
+///
+/// # Panics
+///
+/// Panics when the provider is available and the stored `planning_horizon_days` puts the horizon
+/// out of the range of `DateTime<Utc>`.
+// The sync algorithm (five steps) is intentionally kept in one function so the
 // sequence of guard acquisitions, network calls, and DB writes is auditable in
 // one place. Extracting phases into helpers would hide the locking protocol.
 #[allow(clippy::too_many_lines)]
-// `SyncDecision` is defined after preliminary let-bindings because it captures
-// only the fields that survive Step 2; defining it before the bindings would
-// require forward-declaring variables it depends on.
+// `SyncDecision` sits next to the merge that builds it, which is its only use.
 #[allow(clippy::items_after_statements)]
 pub fn sync_cycle(
     store: &dyn Store,
@@ -581,7 +562,8 @@ pub fn sync_cycle(
         /// `(chunk_id, event_id, etag)` for remote moves accepted without a `SyncOp`.
         accepted_moves: Vec<(String, String, Option<String>)>,
         reschedule_task_ids: std::collections::HashSet<String>,
-        /// Snapshot of `chunk.updated_at` at Step 2 for the Step 4 staleness check.
+        /// Snapshot of `chunk.updated_at` taken while the merge reads the chunks, for the
+        /// staleness check after the push.
         chunk_updated_at_snapshot: std::collections::HashMap<String, DateTime<Utc>>,
     }
 
@@ -688,7 +670,6 @@ pub fn sync_cycle(
             }
         }
 
-        // Mass-delete guard: abort if remote deleted too many synced chunks.
         let remote_deleted_count = chunks_to_delete.len();
         let synced_count = bases.len();
         if synced_count > 0 && remote_deleted_count > std::cmp::max(5, synced_count / 2) {
@@ -758,10 +739,10 @@ pub fn sync_cycle(
     let results = if decision.ops.is_empty() {
         vec![]
     } else {
+        // A failure here can leave provider writes applied with no bases
+        // recorded, so the next cycle must reconcile them.
         sync.execute_sync_ops(now, &calendar_id, &decision.ops)?
     };
-    // The push is all-or-nothing (an error above propagates), so the op list
-    // is exactly what reached the provider.
     let mut push_counts = PushCounts::default();
     for op in &decision.ops {
         match op {
@@ -811,7 +792,8 @@ pub fn sync_cycle(
                 }
             }
 
-            // Update bases for accepted remote moves (chunk was moved locally; no SyncOp issued).
+            // Update bases for accepted remote moves (the remote time was already applied to the
+            // chunk row; no SyncOp issued).
             for (chunk_id, event_id, etag) in &decision.accepted_moves {
                 if let Some(chunk) = tx.get_chunk(chunk_id)? {
                     upsert_chunk_sync_base(tx, &chunk, event_id, etag.as_deref(), now)?;
@@ -822,7 +804,6 @@ pub fn sync_cycle(
         })?;
     } // _guard dropped
 
-    // Trigger incremental reschedule for tasks affected by remote changes.
     if !decision.reschedule_task_ids.is_empty() {
         let _guard = trigger.mutation_guard()?;
         let task_ids: Vec<String> = decision.reschedule_task_ids.into_iter().collect();
@@ -835,17 +816,17 @@ pub fn sync_cycle(
 /// Sync bookkeeping surfaced to the Settings UI.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SyncStatus {
-    /// Completion time of the last successful [`sync_now`], if any.
+    /// Sync reference time (the `now` argument) of the last [`sync_now`] that succeeded while the
+    /// provider was available, if any.
     pub last_sync_at: Option<DateTime<Utc>>,
-    /// Message of the last failed sync; `None` after a successful sync.
+    /// Message of the last failed sync; `None` after a successful sync with an available provider.
     pub last_sync_error: Option<String>,
 }
 
-/// Read the sync bookkeeping recorded by [`sync_now`].
-///
-/// Lenient on a malformed `last_sync_at` (returns `None` rather than an
+/// Reads the sync bookkeeping that the Settings UI shows.
+/// Lenient on a malformed `KEY_LAST_SYNC_AT` (returns `None` rather than an
 /// error): the value is display-only and self-heals on the next successful
-/// sync. A blank `last_sync_error` (the migration seed) maps to `None`.
+/// sync. A blank `KEY_LAST_SYNC_ERROR` ([`NO_SYNC_ERROR`], also the migration seed) maps to `None`.
 ///
 /// # Errors
 ///
@@ -874,28 +855,34 @@ pub struct SyncOutcome {
     pub pushed: PushCounts,
 }
 
-/// Manual "Sync now": pull the external mirror, fully reschedule, then push.
-///
 /// Composition order matters: the full reschedule runs BEFORE the push so the
 /// events pushed to the provider reflect final chunk placements. Remote edits
 /// made since the last sync are absorbed by [`sync_cycle`]'s three-way merge
-/// afterwards; its incremental reschedule (remote deletes) may still adjust
-/// chunks post-push — those adjustments reach the provider on the next sync.
+/// afterwards; its incremental reschedule (remote deletes and accepted
+/// remote moves) may still adjust chunks post-push — those adjustments reach the provider on the next sync.
 ///
-/// Records bookkeeping when the provider is available: `last_sync_at` +
-/// cleared `last_sync_error` on success, the error message on failure. While
-/// disconnected the bookkeeping is untouched — "last sync" means last provider
-/// sync, not last local reschedule.
+/// While the provider is unavailable (no credentials, or in an error backoff), the bookkeeping is
+/// untouched. "last sync" means last provider sync, not last local reschedule.
 ///
-/// Returns a [`SyncOutcome`]: the full reschedule's
-/// [`ScheduleResult`](crate::traits::scheduling::ScheduleResult) plus the
-/// pushed-op counts (all zero while disconnected).
+/// Pulls the provider events into the mirror, runs a full reschedule, then pushes.
+/// A failed pull or reschedule skips the push, and its error is returned.
+/// When the provider is available, a success sets `KEY_LAST_SYNC_AT` to `now` and
+/// `KEY_LAST_SYNC_ERROR` to `NO_SYNC_ERROR`, and a failure sets `KEY_LAST_SYNC_ERROR` to the
+/// error message and leaves `KEY_LAST_SYNC_AT` unchanged.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::CalendarSync`] if the pull or any push step fails.
+/// Returns [`AppError::Validation`] if the stored `KEY_PULL_CALENDAR_IDS` is malformed while the
+/// provider is available.
+/// Returns [`AppError::CalendarSync`] if the pull or any push step fails while the provider is
+/// available.
 /// Returns [`AppError::Database`] or [`AppError::Internal`] on scheduling,
 /// lock, or bookkeeping-write failure.
+///
+/// # Panics
+///
+/// Panics when the stored `planning_horizon_days` puts the horizon out of the range of
+/// `DateTime<Utc>`.
 pub fn sync_now(
     store: &dyn Store,
     sync: &dyn CalendarSync,

@@ -5,9 +5,9 @@
 //! format, verify-before-swap, and the pre-open database peeks used by the
 //! restore check.
 //!
-//! The archive format is deliberately rigid (Decision 2): exactly one entry
-//! named `apreswork.db`. Nothing else from the profile directory is ever
-//! read into an archive — in particular `google_auth.json` (M11.6).
+//! The archive format is deliberately rigid (Decision 2): the database is the
+//! only file ever read from the profile directory into an archive — in
+//! particular never `google_auth.json` (M11.6).
 
 use std::fs;
 use std::io::Write as _;
@@ -32,13 +32,6 @@ pub(crate) const RESTORE_TMP: &str = "apreswork.db.restore-verify";
 /// the next profile activation before the store opens.
 pub const PENDING_IMPORT: &str = "apreswork.db.pending-import";
 
-/// Snapshot the live database and wrap it in a single-entry zip.
-///
-/// The snapshot is taken with `VACUUM INTO` (consistent under WAL), zipped
-/// as [`DB_ENTRY_NAME`], and deleted again; `work_dir` must be writable and
-/// on the same filesystem is not required. Only the snapshot file ever
-/// enters the archive (M11.6).
-///
 /// # Errors
 ///
 /// Returns [`AppError::Database`] when the snapshot fails and
@@ -75,14 +68,7 @@ fn zip_single_file(path: &Path) -> Result<Vec<u8>, AppError> {
     Ok(cursor.into_inner())
 }
 
-/// Extract a backup archive and verify the database inside it.
-///
-/// Verification (Decision 4 safety valve 1): the archive must contain
-/// exactly one entry named [`DB_ENTRY_NAME`]; the extracted database must
-/// pass `PRAGMA integrity_check` and carry a readable `schema_version` no
-/// newer than `max_schema_version`. On success the verified file's path is
-/// returned; on any failure the scratch file is removed and the local
-/// database is untouched.
+/// On any failure the local database is untouched.
 ///
 /// # Errors
 ///
@@ -154,18 +140,10 @@ fn verify_restored_db(path: &Path, max_schema_version: i64) -> Result<(), AppErr
     Ok(())
 }
 
-/// Swap a verified database into place, keeping the replaced one as the
-/// single `*.pre-restore` safety copy (Decision 4 safety valve 2).
-///
-/// The current `apreswork.db` and its WAL sidecars are renamed to
-/// `apreswork.db.pre-restore{,-wal,-shm}` (overwriting the previous safety
-/// copy; stale sidecar copies are removed so the safety copy is never a mix
-/// of two generations), then `verified_db` is renamed in. `verified_db`
-/// must live on the same filesystem — callers stage it in the profile dir.
-///
-/// On failure the already-moved originals are renamed back (best effort),
-/// so the profile keeps a database at the expected path; even if a rollback
-/// rename fails, the safety copy still holds the complete pre-swap data.
+/// Stale sidecar copies are removed so the safety copy is never a mix of two
+/// generations. `verified_db` must live on the same filesystem; callers stage
+/// it in the profile dir. Even if a rollback rename
+/// fails, the safety copy still holds the complete pre-swap data.
 ///
 /// # Errors
 ///
@@ -181,8 +159,8 @@ pub fn swap_in_database(profile_dir: &Path, verified_db: &Path) -> Result<(), Ap
     result
 }
 
-/// Fallible body of [`swap_in_database`]; records every current→safety
-/// rename in `moved_aside` so the caller can roll back on failure.
+/// Fallible body of [`swap_in_database`], which rolls back the renames recorded
+/// in `moved_aside`.
 fn move_aside_and_swap(
     profile_dir: &Path,
     verified_db: &Path,
@@ -207,13 +185,9 @@ fn move_aside_and_swap(
         .map_err(|e| AppError::Backup(format!("could not move restored database in place: {e}")))
 }
 
-/// Read a single config value from a profile database that is not open yet.
-///
-/// Used by the restore check before the store exists. The connection is
-/// opened read-write (WAL recovery after an unclean shutdown may need write
-/// access) but only issues a `SELECT`. Any failure — missing file, missing
-/// table, missing key — reads as `None`: the caller treats the local side
-/// as having no comparable state.
+/// The connection is opened read-write (WAL recovery after an unclean shutdown
+/// may need write access). Any failure reads as
+/// `None`: the caller treats the local side as having no comparable state.
 #[must_use]
 pub fn read_local_config_value(db_path: &Path, key: &str) -> Option<String> {
     if !db_path.exists() {

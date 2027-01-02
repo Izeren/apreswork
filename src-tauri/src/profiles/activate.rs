@@ -32,6 +32,8 @@ use crate::traits::calendar_sync::CalendarSync;
 use crate::traits::scheduling::Scheduler;
 use crate::traits::storage::{ConfigStore as _, Store};
 
+/// `sync_provider` and `creds` select the Google or the noop providers. The keyring entry of the
+/// Google token is derived from the path of [`TOKEN_FILE`] in `profile_dir`.
 fn calendar_providers(
     sync_provider: Option<&str>,
     creds: Option<GoogleCredentials>,
@@ -40,12 +42,15 @@ fn calendar_providers(
     calendar::providers_from_config(sync_provider, creds, &profile_dir.join("google_auth.json"))
 }
 
+/// Creates `profile_dir` when it is absent, and opens or migrates the database in it.
+/// The `SYNC_PROVIDER_KEY` config value selects the calendar and backup providers.
 /// `restore_notice` carries the startup-restore outcome into the state (the restore itself runs before the store opens).
 ///
 /// # Errors
 ///
 /// Returns [`AppError::Internal`] for filesystem/path problems and
-/// [`AppError::Database`] when the store cannot open or migrate.
+/// [`AppError::Database`] when the store cannot open or migrate, or when the
+/// read of `SYNC_PROVIDER_KEY` fails.
 pub fn build_app_state(
     profile_dir: &Path,
     profile: ActiveProfile,
@@ -79,7 +84,11 @@ pub fn build_app_state(
     })
 }
 
-/// Both must happen BEFORE the store opens the database file.
+/// Applies a staged import, or else runs the backup restore check. Either one can replace the
+/// profile's database file, and the replaced file stays as a safety copy.
+/// An applied import gives `Skipped(ImportApplied)`, and no restore check runs.
+/// A staged import that fails is logged, and the restore check runs on the local data.
+/// This must run BEFORE the store opens the database file.
 ///
 /// The store isn't built yet, so the provider key is peeked straight from
 /// the DB file and an ephemeral target (dropped after the check) stands in
@@ -126,7 +135,11 @@ fn persist_restore_bookkeeping(store: &dyn Store, profile_name: &str, outcome: &
     }
 }
 
-/// Run a full reschedule when none has happened in the last 24 hours.
+/// Runs a full reschedule when there is no earlier one, or when the last one is at least
+/// `RESCHEDULE_INTERVAL_HOURS` old. Returns `Ok(true)` when the reschedule ran.
+/// The reschedule reconciles recurring instances, cancels overdue tasks, releases stale fixed
+/// locks, writes the chunk placement and task statuses, and sets `last_reschedule` and
+/// `last_mutation`.
 ///
 /// # Errors
 ///
@@ -183,7 +196,8 @@ fn active_handle<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> ActiveState {
     }
 }
 
-/// Shared preamble for `activate_profile` and `switch_active_profile`: both lock out concurrent activations before touching the slot.
+/// Runs `after` on the slot while it holds the activation guard.
+/// Registers a fresh [`ActiveState`] in `app` when none exists.
 fn with_activation_guard<R: tauri::Runtime, T>(
     app: &tauri::AppHandle<R>,
     after: impl FnOnce(&ActiveState) -> T,
@@ -193,9 +207,14 @@ fn with_activation_guard<R: tauri::Runtime, T>(
     after(&active)
 }
 
+/// Builds the [`AppState`] of `entry` and installs it in the `active` slot.
 /// The caller holds the slot's activation guard and has verified the slot
 /// is empty — a restore swaps the DB file, which must never happen while
 /// an active profile's store has it open.
+/// Before the store opens, a staged import or a newer backup can replace the database file.
+/// The store records the restore outcome, and a due reschedule runs. A failure of either is only
+/// logged.
+/// A [`build_app_state`] error is returned and leaves the slot empty.
 fn activate_core(
     active: &ActiveState,
     data_dir: &Path,
@@ -230,10 +249,11 @@ fn activate_core(
 
 /// Activate a profile into the empty [`ActiveState`] slot (first unlock).
 ///
-/// Composition-root glue (thin by design); the buildable/testable parts live
-/// in [`build_app_state`], [`startup_auto_reschedule`], and the backup
-/// service. The REST server and background timers are process-scoped
-/// (started in `lib.rs::setup()`) and pick the new state up on their own.
+/// Holds the slot's activation guard until the activation ends.
+/// Registers a fresh [`ActiveState`] in `app` when none exists.
+/// Applies a pending staged import by replacing the profile database file before the store opens.
+/// Without a staged import, a newer backup can replace that file.
+/// A due startup reschedule runs.
 ///
 /// # Errors
 ///
@@ -255,9 +275,13 @@ pub fn activate_profile<R: tauri::Runtime>(
 }
 
 /// This is the single implementation of the switch policy (architecture
-/// invariant §1: one definition per policy). [`switch_active_profile`]
-/// delegates to this function after resolving the `ActiveState` from the
-/// `AppHandle`.
+/// invariant §1: one definition per policy).
+/// Holds the activation guard, empties the slot, and activates `entry` into it.
+/// Before the activation, it exports the old profile's backup when the gates of
+/// [`services::backup::export_if_dirty`] pass, and waits for a maximum of [`services::backup::FINAL_EXPORT_TIMEOUT`].
+/// An export failure or timeout is only logged. An empty slot skips the export.
+/// The activation can replace the database file from a staged import or a backup, and can run a
+/// reschedule.
 ///
 /// The old [`AppState`] drops when its last clone releases (in-flight REST
 /// requests and timer ticks resolved their own `Arc` and finish on it).
@@ -288,6 +312,12 @@ pub fn switch_active_profile_direct(
     activate_core(active, data_dir, entry, now, creds)
 }
 
+/// Switches the slot of `app` to `entry`, or activates `entry` when the slot is empty.
+/// Holds the slot's activation guard for the whole switch.
+/// The switch exports the old profile's backup, can replace the database file, and can run a
+/// reschedule: see [`switch_active_profile_direct`].
+/// Registers a fresh [`ActiveState`] in `app` when none exists.
+///
 /// # Errors
 ///
 /// Propagates anything [`switch_active_profile_direct`] returns.
@@ -361,8 +391,8 @@ mod tests {
         let dir_b = dir.path().join("profiles").join("b");
 
         let state_a = build_app_state(&dir_a, test_profile("a"), None, None).expect("build a");
-        // Probe with a key migrations do NOT seed (sync_provider is seeded
-        // into every fresh DB by migration 005, so it can't prove isolation).
+        // Probe with a key that no migration seeds. The migrations seed
+        // `SYNC_PROVIDER_KEY`, so that key cannot prove isolation.
         state_a
             .store
             .set_config_value("isolation_probe", "from-profile-a")
@@ -660,8 +690,7 @@ mod tests {
 
     #[test]
     fn persist_restore_bookkeeping_survives_a_broken_store() {
-        // Bookkeeping is best-effort: a store failure must only log, never
-        // panic or propagate (activation continues).
+        // Best-effort bookkeeping: see persist_restore_bookkeeping
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("apreswork.db");
         let store =

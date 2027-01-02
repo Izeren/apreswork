@@ -129,7 +129,6 @@ fn delete_task_removes_task_and_labels() {
     let loaded = store.get_task(&task.id).expect("get_task");
     assert!(loaded.is_none());
 
-    // Verify labels were cascade-deleted.
     let conn = store.conn.lock().expect("lock");
     let label_count: i64 = conn
         .query_row(
@@ -196,8 +195,8 @@ fn seed_labeled_tasks(store: &SqliteStore) {
     }
 }
 
-/// Seed the standard labeled tasks, run `filter`, and assert the sorted result
-/// titles equal `expected_titles`.
+/// Seeds a new in-memory store, then asserts that the sorted titles of the tasks matched by
+/// `filter` equal `expected_titles`. Panics when listing fails or when they differ.
 fn assert_filter_titles(filter: &TaskFilter, expected_titles: &[&str]) {
     let store = SqliteStore::new_in_memory();
     seed_labeled_tasks(&store);
@@ -211,8 +210,9 @@ fn assert_filter_titles(filter: &TaskFilter, expected_titles: &[&str]) {
     assert_eq!(titles, expected_titles);
 }
 
-/// Seed the standard labeled tasks, run `filter`, and assert exactly one match
-/// whose title is `expected_title`.
+/// Seeds a new in-memory store, then asserts that `filter` matches exactly one task with the
+/// title `expected_title`. Panics when listing fails, when the count is not one, or when the title
+/// differs.
 fn assert_filter_single_title(filter: &TaskFilter, expected_title: &str) {
     let store = SqliteStore::new_in_memory();
     seed_labeled_tasks(&store);
@@ -349,7 +349,6 @@ fn list_tasks_filter_by_search_text() {
     unrelated.description = None;
     store.create_task(&unrelated).expect("create unrelated");
 
-    // Search for "login" — should match login_title (title) and login_desc (description).
     let filter = TaskFilter {
         search_text: Some("login".to_owned()),
         ..TaskFilter::default()
@@ -418,14 +417,12 @@ fn list_tasks_empty_priorities_is_unconstrained() {
 fn get_schedulable_tasks_filters_correctly() {
     let store = SqliteStore::new_in_memory();
 
-    // Pending with remaining time — schedulable.
     let mut task_pending = make_test_task(&store);
     task_pending.status = TaskStatus::Pending;
     task_pending.duration_minutes = 60;
     task_pending.time_logged_minutes = 0;
     store.create_task(&task_pending).expect("create pending");
 
-    // Scheduled with remaining time — schedulable.
     let mut task_scheduled = make_test_task(&store);
     task_scheduled.status = TaskStatus::Scheduled;
     task_scheduled.duration_minutes = 60;
@@ -434,14 +431,12 @@ fn get_schedulable_tasks_filters_correctly() {
         .create_task(&task_scheduled)
         .expect("create scheduled");
 
-    // Completed — not schedulable.
     let mut task_completed = make_test_task(&store);
     task_completed.status = TaskStatus::Completed;
     store
         .create_task(&task_completed)
         .expect("create completed");
 
-    // Pending but fully logged — not schedulable.
     let mut task_fully_logged = make_test_task(&store);
     task_fully_logged.status = TaskStatus::Pending;
     task_fully_logged.duration_minutes = 60;
@@ -450,12 +445,10 @@ fn get_schedulable_tasks_filters_correctly() {
         .create_task(&task_fully_logged)
         .expect("create fully logged");
 
-    // Backlog — not schedulable.
     let mut task_backlog = make_test_task(&store);
     task_backlog.status = TaskStatus::Backlog;
     store.create_task(&task_backlog).expect("create backlog");
 
-    // Cancelled — not schedulable.
     let mut task_cancelled = make_test_task(&store);
     task_cancelled.status = TaskStatus::Cancelled;
     store
@@ -593,7 +586,6 @@ fn list_tasks_filter_by_schedule_id() {
     let schedule_id = task.schedule_id.clone();
     store.create_task(&task).expect("create_task");
 
-    // Matches the task's schedule_id.
     let filter = TaskFilter {
         schedule_id: Some(schedule_id),
         ..TaskFilter::default()
@@ -601,7 +593,6 @@ fn list_tasks_filter_by_schedule_id() {
     let found = store.list_tasks(&filter).expect("list_tasks");
     assert_eq!(found.len(), 1);
 
-    // Non-matching schedule_id returns nothing.
     let filter = TaskFilter {
         schedule_id: Some("nonexistent".to_owned()),
         ..TaskFilter::default()
@@ -672,7 +663,7 @@ fn task_expire_at_none_roundtrips() {
     assert!(loaded.expire_at.is_none());
 }
 
-/// Flatten [`crate::domain::inputs::LabelCount`]s into comparable tuples.
+/// Lists the labels of `store` as (label, task count) pairs. Panics when listing fails.
 fn label_pairs(store: &SqliteStore) -> Vec<(String, i64)> {
     store
         .list_labels()
@@ -709,8 +700,7 @@ fn list_labels_includes_template_only_labels_with_zero_count() {
     let store = SqliteStore::new_in_memory();
     create_labeled_task(&store, &["shared"]);
 
-    // "shared" also on a template must not inflate the task count;
-    // "template-only" must still appear, with a count of 0.
+    // A label on a template must not inflate the task count.
     let mut template = make_test_template(&store);
     template.labels = vec!["shared".to_owned(), "template-only".to_owned()];
     store.create_template(&template).expect("create template");

@@ -1,8 +1,6 @@
 // Copyright 2026 Aleksandr Iushmanov (@izeren)
 // SPDX-License-Identifier: Apache-2.0
 
-//! [`ConfigStore`] implementation.
-//!
 //! Query helpers take a plain `&Connection` and are shared by the
 //! mutex-guarded [`SqliteStore`] impls and the transaction-scoped
 //! [`TxStore`] impls.
@@ -91,6 +89,10 @@ fn get_config(conn: &Connection) -> Result<AppConfig, AppError> {
     })
 }
 
+/// Upserts all eight config keys, so each stored value is replaced. Does not open a
+/// transaction; the caller owns it.
+/// A failed statement gives the database error as `AppError`. The function does not undo the
+/// keys stored before it.
 fn update_config(conn: &Connection, config: &AppConfig) -> Result<(), AppError> {
     let pairs: &[(&str, String)] = &[
         (
@@ -128,6 +130,8 @@ fn update_config(conn: &Connection, config: &AppConfig) -> Result<(), AppError> 
     Ok(())
 }
 
+/// Reads one config value. Gives `None` when `key` is absent. A failed query gives the database
+/// error as `AppError`.
 fn get_config_value(conn: &Connection, key: &str) -> Result<Option<String>, AppError> {
     conn.query_row(
         "SELECT value FROM config WHERE key = ?1",

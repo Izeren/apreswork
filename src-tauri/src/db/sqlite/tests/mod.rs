@@ -1,7 +1,8 @@
 // Copyright 2026 Aleksandr Iushmanov (@izeren)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared fixtures and construction tests for the `SqliteStore` test suite.
+//! Shared fixtures and tests of the `SqliteStore` constructor, transaction guard, and snapshot
+//! method.
 //! Entity-specific tests live in the sibling modules.
 
 mod chunk;
@@ -42,7 +43,8 @@ fn make_test_task(store: &SqliteStore) -> Task {
     }
 }
 
-/// Create a task with the given labels and persist it. Returns the stored task.
+/// Stores a test task with the given labels and returns it.
+/// Panics when the task cannot be stored.
 fn create_labeled_task(store: &SqliteStore, labels: &[&str]) -> Task {
     let mut task = make_test_task(store);
     task.labels = labels.iter().map(|s| (*s).to_owned()).collect();
@@ -100,8 +102,9 @@ fn make_test_schedule() -> Schedule {
     }
 }
 
-/// Create a [`RecurringTemplate`] with sensible defaults, using the
-/// default schedule from seed data.
+/// Builds an unsaved weekly template on Monday and Wednesday with the fixture duration.
+/// `updated_at` is one fixture update interval after `created_at`.
+/// Panics when the store has no default schedule.
 fn make_test_template(store: &SqliteStore) -> RecurringTemplate {
     let schedule_id = default_schedule_id(store);
     let created_at = fixture_base();
@@ -120,8 +123,9 @@ fn make_test_template(store: &SqliteStore) -> RecurringTemplate {
     }
 }
 
-/// Create an [`ExternalEventRecord`] on `2026-03-13` spanning
-/// `start_hour`–`end_hour`, busy and not declined.
+/// Builds an external event on the fixed event date, from `start_hour` to `end_hour` in UTC.
+/// Panics when the date or an hour is not valid. The event is busy, not declined, and not
+/// all-day.
 fn make_external_event(
     event_id: &str,
     calendar_id: &str,
@@ -151,7 +155,7 @@ fn new_in_memory_creates_store() {
 #[test]
 fn wal_mode_enabled() {
     // WAL is only meaningful for file-backed databases; in-memory uses
-    // "memory" journal mode. Test with a temp file instead.
+    // "memory" journal mode.
     let dir = tempfile::tempdir().expect("create temp dir");
     let path = dir.path().join("test.db");
     let store = SqliteStore::new(path.to_str().expect("path to str")).expect("open store");

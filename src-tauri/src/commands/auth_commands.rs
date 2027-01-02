@@ -1,8 +1,8 @@
 // Copyright 2026 Aleksandr Iushmanov (@izeren)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Thin Tauri command wrappers for calendar auth, calendar picker persistence,
-//! manual event pull, manual full sync, sync-status readout, and user-owned
+//! Thin Tauri command wrappers for calendar auth, calendar picker persistence and listing,
+//! manual event pull, manual full sync, sync-status readout and clearing, and user-owned
 //! event create/update/delete (G11).
 
 // Tauri command signatures require by-value `State` and `Vec<String>` params;
@@ -24,9 +24,9 @@ use crate::traits::scheduling::ScheduleResult;
 /// mapping a cancelled/panicked task to [`AppError::Internal`]. `what` names
 /// the task in the error message.
 ///
-/// Use this for any provider call that makes blocking HTTP requests — those
-/// must not run on a tokio worker thread (constructing or dropping a
-/// `reqwest::blocking::Client` there panics with "Cannot drop a runtime…").
+/// Use this for any provider call that makes blocking HTTP requests — those must not run on a
+/// tokio worker thread (constructing or dropping a `reqwest::blocking::Client` there panics
+/// with "Cannot drop a runtime…").
 async fn run_blocking<T>(
     what: &str,
     f: impl FnOnce() -> Result<T, AppError> + Send + 'static,
@@ -45,12 +45,9 @@ where
 /// `google_auth_status`. The code→token exchange completes on a background
 /// worker when the redirect arrives on the one-shot `127.0.0.1` listener.
 ///
-/// # IMPORTANT
-///
-/// This command never opens anything itself.
-///
 /// # Errors
 ///
+/// Returns [`AppError::Validation`] if no profile is active.
 /// Returns [`AppError::CalendarSync`] if no provider is configured or the
 /// flow cannot be started.
 #[tauri::command]
@@ -82,6 +79,7 @@ pub fn google_auth_status(active: tauri::State<'_, ActiveState>) -> Result<AuthS
 ///
 /// # Errors
 ///
+/// Returns [`AppError::Validation`] if no profile is active.
 /// Returns [`AppError::CalendarSync`] if the provider-side disconnect fails
 /// (the DB rows are then left intact so the user can retry).
 /// Returns [`AppError::Database`] if the DB wipe fails.
@@ -95,7 +93,7 @@ pub fn google_disconnect(active: tauri::State<'_, ActiveState>) -> Result<(), Ap
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Validation`] if the stored value is malformed.
+/// Returns [`AppError::Validation`] if no profile is active or the stored value is malformed.
 /// Returns [`AppError::Database`] on storage failure.
 #[tauri::command]
 pub fn get_pull_calendars(active: tauri::State<'_, ActiveState>) -> Result<Vec<String>, AppError> {
@@ -109,7 +107,7 @@ pub fn get_pull_calendars(active: tauri::State<'_, ActiveState>) -> Result<Vec<S
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Validation`] if any calendar id is blank.
+/// Returns [`AppError::Validation`] if no profile is active or any calendar id is blank.
 /// Returns [`AppError::Database`] on storage failure.
 #[tauri::command]
 pub fn set_pull_calendars(
@@ -124,8 +122,9 @@ pub fn set_pull_calendars(
 ///
 /// # Errors
 ///
+/// Returns [`AppError::Validation`] if no profile is active.
 /// Returns [`AppError::CalendarSync`] on provider or network error.
-/// Returns [`AppError::Internal`] if the blocking task is cancelled.
+/// Returns [`AppError::Internal`] if the blocking task panics or is cancelled.
 #[tauri::command]
 pub async fn google_list_calendars(
     active: tauri::State<'_, ActiveState>,
@@ -161,17 +160,15 @@ pub fn run_pull_and_reschedule(
     )
 }
 
-/// Get handles and `now`, then run `f` on a blocking worker.
+/// Runs `f` with the active profile's sync write handles and the current time, on the blocking
+/// pool. Reads the clock once, before the blocking task starts.
 ///
 /// Mirrors `run_sync_handles_op` in the REST layer — kept separate because
 /// Tauri's `spawn_blocking` is distinct from Axum's; see the "Provider / async
 /// lore" note in `src-tauri/CLAUDE.md`.
 ///
-/// # Errors
-///
-/// Returns [`AppError::Validation`] if no profile is active.
-/// Returns [`AppError::Internal`] if the blocking task is cancelled.
-/// Propagates any error from `f`.
+/// Returns [`AppError::Validation`] if no profile is active and [`AppError::Internal`] if the
+/// blocking task panics or is cancelled. Propagates any error from `f`.
 async fn run_sync_tauri_op<T>(
     active: &tauri::State<'_, ActiveState>,
     task_name: &'static str,
@@ -189,7 +186,8 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Internal`] if the blocking task is cancelled.
+/// Returns [`AppError::Validation`] if no profile is active.
+/// Returns [`AppError::Internal`] if the blocking task panics or is cancelled.
 /// Propagates any error from [`run_pull_and_reschedule`].
 #[tauri::command]
 pub async fn pull_external_events(
@@ -198,7 +196,7 @@ pub async fn pull_external_events(
     run_sync_tauri_op(&active, "pull", run_pull_and_reschedule).await
 }
 
-/// Pull the external mirror, fully reschedule, then push chunks to the app calendar.
+/// Runs a full sync of the external mirror and the app calendar.
 ///
 /// Delegates to [`crate::services::sync::sync_now`], which also records the
 /// `last_sync_at` / `last_sync_error` bookkeeping read by `get_sync_status`.
@@ -226,7 +224,8 @@ pub fn run_sync_now(
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Internal`] if the blocking task is cancelled.
+/// Returns [`AppError::Validation`] if no profile is active.
+/// Returns [`AppError::Internal`] if the blocking task panics or is cancelled.
 /// Propagates any error from [`run_sync_now`].
 #[tauri::command]
 pub async fn sync_now(
@@ -239,6 +238,7 @@ pub async fn sync_now(
 ///
 /// # Errors
 ///
+/// Returns [`AppError::Validation`] if no profile is active.
 /// Returns [`AppError::Database`] on storage failure.
 #[tauri::command]
 pub fn get_sync_status(active: tauri::State<'_, ActiveState>) -> Result<SyncStatus, AppError> {
@@ -251,6 +251,7 @@ pub fn get_sync_status(active: tauri::State<'_, ActiveState>) -> Result<SyncStat
 ///
 /// # Errors
 ///
+/// Returns [`AppError::Validation`] if no profile is active.
 /// Returns [`AppError::Database`] on storage failure.
 #[tauri::command]
 pub fn clear_sync_error(active: tauri::State<'_, ActiveState>) -> Result<(), AppError> {
@@ -258,20 +259,19 @@ pub fn clear_sync_error(active: tauri::State<'_, ActiveState>) -> Result<(), App
     state.store.set_config_value("last_sync_error", "")
 }
 
-/// Create a user-owned calendar event, write it through to the provider, mirror
-/// it locally, and reschedule.
+/// Creates a user-owned calendar event in the provider and the local mirror, and triggers a
+/// reschedule.
 ///
-/// Delegates to [`crate::services::sync::create_user_event`]: the provider write
-/// runs first (network; outside the mutation guard), then the local mirror write
-/// and full reschedule run under the guard.
+/// Delegates to [`crate::services::sync::create_user_event`]; the locking order is
+/// explained in [`run_pull_and_reschedule`].
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Validation`] if `calendar_id` is blank or the payload is
-/// invalid (blank title, or start not before end).
+/// Returns [`AppError::Validation`] if no profile is active, if `calendar_id` is blank, or if the
+/// payload is invalid (blank title, or start not before end).
 /// Returns [`AppError::CalendarSync`] if the provider write fails.
 /// Returns [`AppError::Database`] or [`AppError::Internal`] on mirror-write,
-/// scheduling, or lock failure, or if the blocking task is cancelled.
+/// scheduling, or lock failure, or if the blocking task panics or is cancelled.
 #[tauri::command]
 pub async fn create_user_event(
     active: tauri::State<'_, ActiveState>,
@@ -302,12 +302,12 @@ pub async fn create_user_event(
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Validation`] if `calendar_id`/`event_id` are blank or the
-/// payload is invalid.
+/// Returns [`AppError::Validation`] if no profile is active, if `calendar_id`/`event_id` are
+/// blank, or if the payload is invalid.
 /// Returns [`AppError::NotFound`] if the event is not mirrored locally.
 /// Returns [`AppError::CalendarSync`] if the provider write fails.
 /// Returns [`AppError::Database`] or [`AppError::Internal`] on mirror-write,
-/// scheduling, or lock failure, or if the blocking task is cancelled.
+/// scheduling, or lock failure, or if the blocking task panics or is cancelled.
 #[tauri::command]
 pub async fn update_user_event(
     active: tauri::State<'_, ActiveState>,
@@ -339,11 +339,11 @@ pub async fn update_user_event(
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Validation`] if `calendar_id`/`event_id` are blank.
+/// Returns [`AppError::Validation`] if no profile is active or `calendar_id`/`event_id` are blank.
 /// Returns [`AppError::NotFound`] if the event is not mirrored locally.
 /// Returns [`AppError::CalendarSync`] if the provider delete fails.
 /// Returns [`AppError::Database`] or [`AppError::Internal`] on mirror-write,
-/// scheduling, or lock failure, or if the blocking task is cancelled.
+/// scheduling, or lock failure, or if the blocking task panics or is cancelled.
 #[tauri::command]
 pub async fn delete_user_event(
     active: tauri::State<'_, ActiveState>,

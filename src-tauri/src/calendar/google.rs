@@ -3,9 +3,9 @@
 
 //! Google `OAuth2` provider — loopback-redirect PKCE flow.
 //!
-//! All Google-specific details (`OAuth2` consent URL, token endpoint, credential
-//! types, PKCE verifier, pending-flow state) are encapsulated here. Only
-//! neutral trait types cross the boundary into the rest of the app.
+//! All Google-specific details (`OAuth2` consent URL, token endpoint, PKCE
+//! verifier, pending-flow state) are encapsulated here. Callers use the
+//! `CalendarSync` trait and the credential types that construct the provider.
 //!
 //! # Security
 //!
@@ -44,7 +44,7 @@ const TOKEN_REFRESH_MARGIN_SECS: i64 = 60;
 const DEFAULT_TOKEN_TTL_SECS: i64 = 3600;
 const HTTP_REQUEST_BUFFER_SIZE: usize = 4096;
 
-/// Client credentials compiled into the binary at build time.
+/// Client credentials for the Google OAuth app, from compile-time variables or the OS keyring.
 ///
 /// For Google "Desktop" app type the `client_secret` is not truly secret —
 /// it is embedded in every distributed copy of the binary, which is
@@ -59,15 +59,14 @@ const HTTP_REQUEST_BUFFER_SIZE: usize = 4096;
 #[derive(Clone)]
 pub struct GoogleCredentials {
     pub client_id: String,
-    /// `OAuth2` client secret (not confidential for desktop apps).
     pub client_secret: String,
 }
 
 impl GoogleCredentials {
     /// Read credentials from compile-time environment variables.
     ///
-    /// Returns `None` when either variable is absent or empty (provider
-    /// unavailable).
+    /// Returns `None` when either variable is absent or empty after trimming (provider
+    /// unavailable). Returned strings have no leading or trailing whitespace.
     #[must_use]
     pub fn compiled() -> Option<Self> {
         let id = option_env!("APRESWORK_GOOGLE_CLIENT_ID")
@@ -86,15 +85,9 @@ impl GoogleCredentials {
         }
     }
 
-    /// Resolve credentials: keyring takes precedence; compiled env vars are
-    /// the fallback.
-    ///
-    /// The `from_keyring_fn` parameter is injected so callers can test the
-    /// policy without touching the OS keyring.
-    ///
-    /// # Errors
-    ///
-    /// Propagates any error returned by `from_keyring_fn`.
+    /// Resolve credentials: keyring takes precedence; compiled env vars are the fallback.
+    /// The `from_keyring_fn` parameter is injected so callers can test the policy without
+    /// touching the OS keyring. Propagates any error returned by `from_keyring_fn`.
     pub(crate) fn resolve(
         compiled: Option<Self>,
         from_keyring_fn: impl FnOnce() -> Result<Option<Self>, AppError>,
@@ -105,22 +98,20 @@ impl GoogleCredentials {
         }
     }
 
-    /// Read credentials from the OS keyring.
-    ///
     /// # Errors
     ///
-    /// Returns [`AppError::CalendarSync`] when the keyring is unavailable or
-    /// the stored blob cannot be deserialized.
+    /// Returns [`AppError::CalendarSync`] when the keyring is unavailable or the stored blob
+    /// cannot be deserialized.
     pub fn from_keyring() -> Result<Option<Self>, AppError> {
         ClientCredentialStore::new()?.load()
     }
 
-    /// Convenience wrapper for cold-start credential resolution — see
-    /// [`Self::resolve`] for policy and testing notes.
+    /// Convenience wrapper for cold-start credential resolution — see [`Self::resolve`] for
+    /// policy and testing notes.
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::CalendarSync`] when `from_keyring_fn` fails.
+    /// Errors from `from_keyring_fn` pass through unchanged.
     pub fn env_or_keyring(
         from_keyring_fn: impl FnOnce() -> Result<Option<Self>, AppError>,
     ) -> Result<Option<Self>, AppError> {
@@ -149,24 +140,21 @@ impl Default for GoogleEndpoints {
     }
 }
 
-// ── Pending auth state ────────────────────────────────────────────────────────
-
 /// Shared slot for the currently-active (if any) loopback flow.
 struct PendingSlot {
     current: Option<PendingAuth>,
-    /// Monotonically incrementing generation counter. A new `begin_auth` call
-    /// bumps this, superseding any prior in-flight flow.
+    /// Generation counter. `begin_auth` and `disconnect` each increment it, which supersedes
+    /// any prior in-flight flow. It wraps on overflow.
     generation: u64,
 }
 
-/// Metadata for an in-flight flow (no tokens or PKCE verifiers here — those
-/// move into the worker thread at spawn time).
+/// Metadata for an in-flight flow (no tokens or PKCE verifiers here; the PKCE verifier moves
+/// into the worker thread at spawn time).
 struct PendingAuth {
     generation: u64,
     deadline: Instant,
 }
 
-/// In-memory access-token cache. Never written to disk.
 struct CachedToken {
     access_token: String,
     expires_at: DateTime<Utc>,
@@ -184,7 +172,7 @@ struct RefreshResponse {
 /// Thread-safe: `pending` and `cached_token` are guarded by `Mutex`; all other
 /// fields are either immutable after construction or `Clone + Send`.
 //
-// CalendarSync suffix repeats the module name; allowed per the trait's own
+// `GoogleCalendarSync` starts with the module name `google`; allowed per the trait's own
 // module_name_repetitions allow on the trait definition.
 #[allow(clippy::module_name_repetitions)]
 pub struct GoogleCalendarSync {
@@ -199,7 +187,8 @@ pub struct GoogleCalendarSync {
 }
 
 impl GoogleCalendarSync {
-    /// Construct with production defaults (real Google endpoints, 5-min timeout).
+    /// Construct with production defaults: the `GoogleEndpoints::default` URLs and the
+    /// `AUTH_TIMEOUT_SECS` timeout.
     ///
     /// # Errors
     ///
@@ -216,8 +205,6 @@ impl GoogleCalendarSync {
     }
 
     /// Internal constructor shared by the production and test paths.
-    ///
-    /// # Panics
     ///
     /// Panics if `reqwest::blocking::Client` cannot be built (TLS init failure).
     fn build(
@@ -282,7 +269,8 @@ impl GoogleCalendarSync {
         &self.keyring
     }
 
-    /// Return the cached access token without any expiry check.
+    /// Return the cached access token without any expiry check. Gives `None` when no token is
+    /// cached. Panics if the cache lock is poisoned.
     #[cfg(test)]
     pub(crate) fn cached_access_token(&self) -> Option<String> {
         self.cached_token
@@ -293,16 +281,14 @@ impl GoogleCalendarSync {
     }
 
     /// Return the current access token, refreshing if needed.
-    ///
-    /// Serves from the in-memory cache when the cached token has more than 60 s
-    /// remaining. On a cache miss, loads the refresh token from the keyring and
-    /// performs an HTTP refresh grant. Pass `force_refresh: true` on a 401 retry
-    /// to bypass the cache and always fetch a new token.
-    ///
-    /// # Errors
-    ///
-    /// `CalendarSync("reconnect required …")` when there is no keyring credential
-    /// or the credential has no refresh token.
+    /// Serves from the in-memory cache when the cached token has more than
+    /// `TOKEN_REFRESH_MARGIN_SECS` remaining. Pass `force_refresh: true` on a 401 retry to
+    /// bypass the cache and always fetch a new token.
+    /// A refresh saves the new credential to the keyring and replaces the cached token only when
+    /// the save succeeds.
+    /// Gives `AppError::CalendarSync` when there is no keyring credential or the credential has
+    /// no refresh token. Keyring read errors and `refresh` errors pass through unchanged.
+    /// Panics if the cache lock is poisoned.
     pub(crate) fn access_token(
         &self,
         now: DateTime<Utc>,
@@ -329,8 +315,12 @@ impl GoogleCalendarSync {
         self.refresh(cred, now)
     }
 
-    /// Preserves the old refresh token when the response omits it (Google's
-    /// behaviour on some re-consent scenarios).
+    /// Exchanges the stored refresh token for a new access token, then saves the result and
+    /// caches it only when the save succeeds. Keeps the old refresh token when the response omits one. Returns the new access
+    /// token.
+    /// Gives `AppError::CalendarSync` when the refresh token is missing, the request fails, the
+    /// HTTP status is not a success, or the response does not parse. A keyring save error is
+    /// returned as well.
     fn refresh(&self, cred: PersistedCredential, now: DateTime<Utc>) -> Result<String, AppError> {
         let started = std::time::Instant::now();
         let refresh_token = cred.refresh_token.ok_or_else(|| {
@@ -402,6 +392,7 @@ impl GoogleCalendarSync {
         &self.endpoints
     }
 
+    /// Panics if the cache lock is poisoned.
     fn has_cached_token(&self) -> bool {
         self.cached_token.lock().expect("cache lock").is_some()
     }
@@ -452,7 +443,7 @@ impl CalendarSync for GoogleCalendarSync {
             ))
             // Read/write events on the user's own calendars: reads mirror busy
             // blocks; writes back in-app create/edit/delete of user-owned events
-            // (G11 write-through). Broader than `calendar.app.created`, which only
+            // (G11 write-through). Broader than `OAUTH_SCOPE_APP_CREATED`, which only
             // covers the dedicated app calendar.
             .add_scope(Scope::new(
                 "https://www.googleapis.com/auth/calendar.events".to_owned(),
@@ -466,7 +457,7 @@ impl CalendarSync for GoogleCalendarSync {
             ))
             .set_pkce_challenge(pkce_challenge)
             .add_extra_param("access_type", "offline")
-            // `prompt=consent` ensures Google returns a refresh token (required
+            // `OAUTH_PROMPT_CONSENT` ensures Google returns a refresh token (required
             // for the "Testing" publishing status where tokens expire after 7 days).
             .add_extra_param("prompt", "consent")
             .url();
@@ -528,7 +519,6 @@ impl CalendarSync for GoogleCalendarSync {
                 if now_instant < pending_auth.deadline {
                     return AuthStatus::Pending;
                 }
-                // Deadline expired — clean up and fall through.
                 slot.current = None;
             }
         }
@@ -659,6 +649,8 @@ fn default_backoff() -> google_http::BackoffPolicy {
     google_http::BackoffPolicy::default()
 }
 
+/// Builds the OAuth client for `creds`, `endpoints`, and `redirect_uri`. Gives `Err` when the auth
+/// URL, token URL, or redirect URI does not parse. The message names which of the three failed.
 fn build_oauth_client(
     creds: &GoogleCredentials,
     endpoints: &GoogleEndpoints,
@@ -678,6 +670,9 @@ fn build_oauth_client(
         .set_redirect_uri(redirect))
 }
 
+/// Waits up to `timeout` for one connection on `listener`, using a spawned thread.
+/// Gives `None` when the listener cannot be cloned, when `accept` fails, or when the timeout
+/// passes. After a timeout, the spawned thread keeps waiting on `accept`.
 fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> Option<TcpStream> {
     let listener_clone = match listener.try_clone() {
         Ok(l) => l,
@@ -703,8 +698,13 @@ fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> Option<TcpS
     }
 }
 
-/// On success, writes the token file (unless the flow was superseded by a
-/// newer `begin_auth`). Always clears `current` from the pending slot when done.
+/// Waits up to `auth_timeout` for one redirect on `listener` and exchanges its code for a token.
+/// A timeout, a rejected redirect, or a failed exchange ends the flow with no token.
+/// On success, `finish_flow` saves the credential to the OS keyring and updates the cache only
+/// when the save succeeds, unless a newer `begin_auth` or `disconnect` superseded this flow or
+/// `auth_status` cleared the slot at its deadline. It clears `current` only when this flow still
+/// owns the slot. Wakes waiters on `pending_changed` in every case.
+/// The token expiry is counted from `flow_started_at`.
 #[allow(clippy::too_many_arguments)]
 fn run_auth_worker(
     listener: &TcpListener,
@@ -754,6 +754,9 @@ fn run_auth_worker(
     );
 }
 
+/// Returns the HTML page that the browser shows after the redirect. `success` selects the success
+/// or the failure page.
+///
 /// Must be served with an explicit UTF-8 charset (header + meta) — without it
 /// browsers fall back to Latin-1 and mangle the non-ASCII text. The phrase
 /// "close this tab" is asserted by the loopback tests.
@@ -797,9 +800,14 @@ fn redirect_page(success: bool) -> String {
 /// Takes `pkce_verifier` by value (consumed by the exchange if it reaches
 /// that point — `set_pkce_verifier` requires ownership).
 ///
-/// Returns `Ok(Some(token))` on success, `Ok(None)` on CSRF failure / error
-/// param, `Err` on unrecoverable IO.
-// TODO(too-many-lines): split; task 019f9907-ed75-7552-8051-5fe4ffd2e01b
+/// Returns `Ok(Some(token))` on success and `Ok(None)` when the redirect has an
+/// error param, a state mismatch, or no code. Returns `Err(())` after a read or
+/// URL parse error, when the OAuth client cannot be built, or when the token
+/// exchange fails.
+///
+/// Writes the result page to `stream` before it checks the result. A write error is ignored.
+/// The token expiry is counted from `flow_started_at`.
+// TODO(too-many-lines): split; see begin_auth
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn parse_and_exchange(
     mut stream: TcpStream,
@@ -811,7 +819,7 @@ fn parse_and_exchange(
     http: &reqwest::blocking::Client,
     now: DateTime<Utc>,
 ) -> Result<Option<StoredToken>, ()> {
-    // Read at most 4 KiB (the request line + headers — no body on a GET).
+    // Read at most HTTP_REQUEST_BUFFER_SIZE bytes (the request line and headers, no body on a GET).
     let mut buf = vec![0u8; HTTP_REQUEST_BUFFER_SIZE];
     let n = stream.read(&mut buf).map_err(|e| {
         log::warn!("auth worker: read error: {}", e.kind());
@@ -893,10 +901,10 @@ fn parse_and_exchange(
     }))
 }
 
-/// Commit the result of a finished auth flow into shared state.
-///
-/// If `my_generation` no longer matches the slot's `current` generation, the
-/// flow was superseded — discard any token silently (never persist anything).
+/// A superseded flow never persists its token and leaves `pending.current` unchanged.
+/// Otherwise, clears `pending.current`. When `stored_token` is `Some`, also saves it to the
+/// keyring and updates the cache. Wakes waiters in every case. A keyring save error is logged and
+/// leaves the cache unchanged. Panics if the pending slot lock is poisoned.
 fn finish_flow(
     pending: &Arc<Mutex<PendingSlot>>,
     pending_changed: &Arc<Condvar>,

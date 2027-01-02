@@ -39,8 +39,6 @@ pub struct ActiveProfile {
     pub name: String,
 }
 
-/// Always-managed Tauri state: the profile registry and where it lives.
-///
 /// Managed during `setup()` — before any profile is unlocked — so the gate
 /// commands can list, create, and unlock profiles while `AppState` does not
 /// exist yet.
@@ -59,8 +57,6 @@ impl ProfilesState {
         }
     }
 
-    /// Lock the registry, mapping a poisoned mutex to a clean error.
-    ///
     /// # Errors
     ///
     /// Returns [`AppError::Internal`] if a previous holder panicked.

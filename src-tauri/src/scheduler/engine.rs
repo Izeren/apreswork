@@ -36,8 +36,8 @@ impl Scheduler for DefaultScheduler {
 /// Whether a task should be deferred because it cannot start within the planning
 /// horizon. With `start_date > horizon_end` no slot is eligible (`is_eligible`
 /// requires `slot.start >= start_date`), but that is not an "unschedulable"
-/// failure — the task simply belongs to a later window, so it is skipped without a
-/// warning. A deadline that itself falls within the horizon is the exception: the
+/// failure — the task simply belongs to a later window, so the caller skips it without a
+/// warning when it has remaining minutes. A deadline that itself falls within the horizon is the exception: the
 /// task is due before it can start, a genuine conflict that must surface normally.
 fn deferred_beyond_horizon(task: &Task, horizon_end: DateTime<Utc>) -> bool {
     task.start_date.is_some_and(|start| {
@@ -45,9 +45,9 @@ fn deferred_beyond_horizon(task: &Task, horizon_end: DateTime<Utc>) -> bool {
     })
 }
 
-/// If a task is fully covered by fixed/completed chunks but those chunks extend past
-/// the task's deadline, emit a `DeadlineViolation` warning so it surfaces in the
-/// Status view.
+/// Adds a `DeadlineViolation` warning when the latest fixed chunk of `task` ends after its
+/// deadline, so it surfaces in the Status view. The caller uses it only for a task with no
+/// remaining minutes.
 fn warn_if_fixed_past_deadline(
     task: &Task,
     fixed_by_task: &HashMap<String, Vec<&Chunk>>,
@@ -85,7 +85,6 @@ fn schedule_impl(input: ScheduleInput) -> ScheduleResult {
         min_break_minutes,
     } = input;
 
-    // Step 1 — compute remaining duration per task (SCHEDULER_ALGORITHM.md §5).
     let fixed_by_task = group_fixed_by_task(&existing_fixed_chunks);
     let remaining_by_task: HashMap<String, i64> = tasks
         .iter()
@@ -149,7 +148,6 @@ fn schedule_impl(input: ScheduleInput) -> ScheduleResult {
             place_splittable(task, remaining, &mut state);
         }
 
-        // Deadline violation check: if any chunk was placed, check the latest end.
         // TODO(M1): for partially-covered tasks (remaining > 0 with fixed chunks),
         // this check has two gaps: (a) if a fixed chunk ends after the deadline but
         // the latest *placed* chunk does not, no warning fires at all; (b) if no
@@ -191,7 +189,8 @@ fn schedule_impl(input: ScheduleInput) -> ScheduleResult {
 /// Returns `slot_start` unchanged when there is a natural gap before the slot,
 /// or when the cumulative budget has not yet been exhausted.
 /// Returns `slot_start + min_break` when the preceding block is adjacent and
-/// has accumulated exactly `max_cont` minutes of continuous work.
+/// has accumulated at least `max_cont` minutes of continuous work (`update_timeline` caps the
+/// stored value at `max_cont`).
 fn apply_break(
     slot_start: DateTime<Utc>,
     timeline: &BTreeMap<DateTime<Utc>, i64>,
@@ -205,7 +204,6 @@ fn apply_break(
             return slot_start + Duration::minutes(min_break);
         }
     }
-    // Either no predecessor, a gap exists, or budget not exhausted.
     slot_start
 }
 
@@ -213,10 +211,11 @@ fn apply_break(
 /// timeline.
 ///
 /// If the chunk is adjacent to an existing timeline entry (i.e. a previous
-/// chunk ended exactly at `chunk.start_time`), the cumulative value is carried
+/// chunk ended exactly at `chunk_start`), the cumulative value is carried
 /// forward. The old entry is preserved as-is; only the new end-time key is
 /// inserted (or updated if it already exists, which can happen when two tasks
 /// produce chunks ending at the same time).
+/// The stored cumulative value is capped at `max_cont`.
 fn update_timeline(
     timeline: &mut BTreeMap<DateTime<Utc>, i64>,
     chunk_start: DateTime<Utc>,
@@ -240,11 +239,8 @@ fn update_timeline(
     timeline.insert(chunk_end, cumulative);
 }
 
-/// Mutable scheduling state threaded through task placement: the free slots
-/// to consume, chunks placed so far, warnings collected, and the continuous-
-/// work timeline. Bundled into one struct so `place_no_split` and
-/// `place_splittable` share a single parameter instead of duplicating the
-/// same six-argument list.
+/// Bundled into one struct so `place_no_split` and `place_splittable` share a single parameter
+/// instead of passing each of these values as a separate argument.
 struct PlacementState<'a> {
     free_slots: &'a mut Vec<AvailableSlot>,
     placed: &'a mut Vec<Chunk>,
@@ -257,10 +253,13 @@ struct PlacementState<'a> {
 
 /// Place a `no_split` task as a single chunk into the first eligible slot that
 /// can accommodate the entire remaining duration.
+/// If a chunk that ends at the slot start has reached the continuous work cap, the chunk starts
+/// `min_break` after the slot start, and the fit check uses that start.
 ///
 /// Per spec §5.3 exception: a `no_split` task longer than `max_cont` is placed
 /// as a single block (violating the continuous cap), but `update_timeline` is
 /// called so that a break is enforced after it for subsequent tasks.
+/// If no slot fits, an `Unschedulable` warning is added and the task is not placed.
 fn place_no_split(task: &Task, remaining: i64, state: &mut PlacementState) {
     let duration = remaining;
 
@@ -303,7 +302,10 @@ fn place_no_split(task: &Task, remaining: i64, state: &mut PlacementState) {
 
 /// Place a splittable task greedily across multiple slots, respecting
 /// `min_chunk_minutes`, break-enforcement, and the continuous work cap.
-// TODO(too-many-lines): split; task 019f9907-ed75-7552-8051-5fe4ffd2e01b
+/// A remainder at or below `min_chunk_minutes` needs a slot at least that wide, and the continuous
+/// work cap can cut it into shorter chunks. Minutes that no slot can hold add an `Unschedulable`
+/// warning.
+// TODO(too-many-lines): see schedule_impl
 #[allow(clippy::too_many_lines)]
 fn place_splittable(task: &Task, remaining: i64, state: &mut PlacementState) {
     let mut remaining = remaining;
@@ -319,7 +321,6 @@ fn place_splittable(task: &Task, remaining: i64, state: &mut PlacementState) {
 
         let eff_start = apply_break(slot.start, state.timeline, state.max_cont, state.min_break);
 
-        // If the break pushes eff_start past the slot end, skip this slot.
         if eff_start >= slot.end {
             slot_idx += 1;
             continue;
@@ -347,21 +348,16 @@ fn place_splittable(task: &Task, remaining: i64, state: &mut PlacementState) {
         };
         chunk_dur = chunk_dur.min(cont_budget);
 
-        // Enforce minimum chunk size.
         if chunk_dur < task.min_chunk_minutes {
             if remaining <= task.min_chunk_minutes {
-                // Final-chunk exception: the task has a sub-floor remainder. Allow
-                // placement only if the slot is at least `min_chunk_minutes` wide AND
-                // the continuous-work budget is not exhausted (`chunk_dur > 0`). Without
-                // the budget guard a `min_break = 0` config produces zero-length chunks
-                // and an infinite loop because `consume_slot` leaves the slot unchanged.
+                // Without the budget guard a `min_break = 0` config produces zero-length
+                // chunks and an infinite loop because `consume_slot` leaves the slot
+                // unchanged.
                 if available_in_slot < task.min_chunk_minutes || chunk_dur <= 0 {
                     slot_idx += 1;
                     continue;
                 }
-                // Slot is floor-sized and budget allows; place the sub-floor remainder.
             } else {
-                // Not the final chunk and slot is too small — skip.
                 slot_idx += 1;
                 continue;
             }
@@ -399,6 +395,7 @@ fn place_splittable(task: &Task, remaining: i64, state: &mut PlacementState) {
 /// Remove the slot at `slot_idx` and insert up to two fragments for the
 /// portions of the slot that fall before and after `[chunk_start, chunk_end)`.
 /// Fragments are inserted in sorted order at `slot_idx`.
+/// Panics when `slot_idx` is not less than `free_slots.len()`.
 fn consume_slot(
     free_slots: &mut Vec<AvailableSlot>,
     slot_idx: usize,
@@ -411,7 +408,6 @@ fn consume_slot(
         schedule_id,
     } = free_slots.remove(slot_idx);
 
-    // Fragment before the chunk.
     let mut insert_pos = slot_idx;
     if slot_start < chunk_start {
         free_slots.insert(
@@ -425,7 +421,6 @@ fn consume_slot(
         insert_pos += 1;
     }
 
-    // Fragment after the chunk.
     if chunk_end < slot_end {
         free_slots.insert(
             insert_pos,
@@ -449,6 +444,10 @@ fn is_eligible(slot: &AvailableSlot, task: &Task) -> bool {
             .is_none_or(|start_date| slot.start >= start_date)
 }
 
+/// Builds a new `Scheduled` chunk of `task`, starting at `start` and lasting `duration_minutes`.
+/// The id is a new `UUIDv7` stamped with `now`; a `now` before the Unix epoch gives the id no
+/// whole seconds and keeps its fraction.
+/// `created_at` and `updated_at` are both `now`. The chunk is not fixed and has no logged minutes.
 fn make_chunk(
     task: &Task,
     start: DateTime<Utc>,

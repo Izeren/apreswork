@@ -3,8 +3,6 @@
 
 //! Archive plumbing tests: build/verify round-trip, malformed-archive
 //! rejection, swap-in with safety copy + rollback, and the pre-open peeks.
-//! Shared fixtures (mock target, zip builders, seeded profile dirs) live in
-//! the parent test module.
 
 use tempfile::tempdir;
 use test_case::test_case;
@@ -44,7 +42,6 @@ fn backup_zip_round_trips_through_verify() {
 
 #[test]
 fn backup_zip_contains_only_the_database_never_the_token_file() {
-    // M11.6: a token file sitting in the work dir must never enter the zip.
     let store = test_store();
     let work = tempdir().expect("workdir");
     std::fs::write(work.path().join("google_auth.json"), b"{\"secret\":1}").expect("token file");
@@ -138,8 +135,7 @@ fn verify_rejects_a_database_without_schema_version() {
 
 #[test]
 fn build_backup_zip_clears_a_stale_snapshot_scratch_file() {
-    // A crash between snapshot and cleanup leaves the scratch file behind;
-    // the next export must clear it rather than fail.
+    // A crash between snapshot and cleanup leaves the scratch file behind.
     let store = test_store();
     let work = tempdir().expect("workdir");
     std::fs::write(work.path().join(archive::SNAPSHOT_TMP), b"crashed export").expect("stale");
@@ -195,8 +191,7 @@ fn swap_keeps_the_replaced_database_as_the_safety_copy() {
 #[test]
 fn swap_never_mixes_two_safety_copy_generations() {
     let dir = tempdir().expect("dir");
-    // Current DB has no WAL sidecars, but a previous restore left safety
-    // copies including a -wal. That stale -wal must go.
+    // A previous restore left a stale -wal safety copy.
     std::fs::write(dir.path().join(DB_ENTRY_NAME), "old2").expect("seed");
     std::fs::write(
         dir.path().join(format!("{DB_ENTRY_NAME}.pre-restore")),

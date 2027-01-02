@@ -69,8 +69,6 @@ fn bare_rig(
     (sync, scheduler, trigger)
 }
 
-/// A fresh store, clock, and [`bare_rig`] — the setup shared by every test
-/// that starts from an empty mirror (nothing seeded yet).
 fn fresh_rig() -> (
     std::sync::Arc<SqliteStore>,
     DateTime<Utc>,
@@ -84,8 +82,6 @@ fn fresh_rig() -> (
     (store, now, sync, scheduler, trigger)
 }
 
-/// Build a rig, call `create_user_event` for `"cal-a"` with `payload`/`now`,
-/// and unwrap the result. Returns `(store, sync, record)` for assertions.
 fn create_ok(
     now: DateTime<Utc>,
     payload: &UserEventPayload,
@@ -109,8 +105,6 @@ fn create_ok(
     (store, sync, record)
 }
 
-// create_user_event ──────────────────────────────────────────────────────────
-
 #[test]
 fn create_user_event_writes_through_mirrors_and_reschedules() {
     let now = Utc::now();
@@ -132,7 +126,6 @@ fn create_user_event_writes_through_mirrors_and_reschedules() {
     );
     assert_eq!(record.updated_at, now, "updated_at is the injected now");
 
-    // Provider recorded exactly one Create op with the payload verbatim.
     assert_eq!(
         sync.get_recorded_user_event_ops(),
         vec![UserEventOp::Create {
@@ -141,7 +134,6 @@ fn create_user_event_writes_through_mirrors_and_reschedules() {
         }]
     );
 
-    // Mirror holds the new row under the provider-assigned event id.
     assert_eq!(count_rows(&store, "external_events"), 1);
     let mirrored = store
         .get_external_event("cal-a", "mock-ev-0")
@@ -160,7 +152,6 @@ fn create_user_event_all_day_mirrors_all_day_flag() {
     };
     let (store, _sync, record) = create_ok(now, &payload);
 
-    // The all-day flag flows payload → provider echo → mirror record and row.
     assert!(
         record.all_day,
         "an all-day payload mirrors as all_day = true"
@@ -201,7 +192,6 @@ fn create_user_event_provider_error_leaves_no_mirror_row() {
     );
 }
 
-/// Which field of the create request is invalid.
 #[derive(Debug, Clone, Copy)]
 enum BadInput {
     BlankCalendar,
@@ -249,12 +239,9 @@ fn create_user_event_rejects_invalid_input(bad: BadInput) {
         matches!(err, AppError::Validation(_)),
         "expected Validation, got: {err:?}"
     );
-    // Validation fails before any provider write or mirror mutation.
     assert_eq!(sync.get_recorded_user_event_ops(), []);
     assert_eq!(count_rows(&store, "external_events"), 0);
 }
-
-// update_user_event ──────────────────────────────────────────────────────────
 
 #[test]
 fn update_user_event_writes_through_remirrors_preserving_row_id() {
@@ -287,7 +274,6 @@ fn update_user_event_writes_through_remirrors_preserving_row_id() {
         "returned record echoes the persisted row id, not a throwaway surrogate"
     );
 
-    // Provider recorded the Update op with the new payload.
     assert_eq!(
         sync.get_recorded_user_event_ops(),
         vec![UserEventOp::Update {
@@ -297,7 +283,6 @@ fn update_user_event_writes_through_remirrors_preserving_row_id() {
         }]
     );
 
-    // Mirror updated in place: same DB id (upsert on conflict), new title.
     let back = store
         .get_external_event("cal-a", "ev-1")
         .expect("get")
@@ -363,8 +348,6 @@ fn update_user_event_provider_error_leaves_mirror_unchanged() {
         .expect("row still present");
     assert_eq!(back.title, "Original", "mirror unchanged on provider error");
 }
-
-// delete_user_event ──────────────────────────────────────────────────────────
 
 #[test]
 fn delete_user_event_writes_through_and_removes_mirror() {
@@ -447,8 +430,6 @@ fn delete_user_event_provider_error_keeps_mirror_row() {
     );
 }
 
-/// Both update and delete reject a blank `event_id` at the trust boundary,
-/// before touching the provider.
 #[test]
 fn update_and_delete_reject_blank_event_id() {
     let (store, now, sync, scheduler, trigger) = fresh_rig();

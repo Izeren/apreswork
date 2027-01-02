@@ -1,12 +1,8 @@
 // Copyright 2026 Aleksandr Iushmanov (@izeren)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Full reschedule orchestration service.
-//!
-//! The [`reschedule`] function implements the full scheduling pipeline:
-//! reconcile recurring instances → auto-cancel overdue → shared prep
-//! (`ReschedulePrep`: config, horizon, fixed chunks, free slots) →
-//! run scheduler → apply diff → sync statuses → persist config.
+//! Reschedule orchestration: the full pass ([`reschedule`]) and the cascade pass
+//! ([`reschedule_incremental`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -26,9 +22,7 @@ use crate::traits::scheduling::{
 };
 use crate::traits::storage::Store;
 
-/// Fixed chunks older than this many hours are considered stale: the scheduled
-/// slot was missed, so the lock is dead weight and must be released before the
-/// next reschedule so the task can be placed into a future slot.
+/// Stale fixed-chunk lock age: see `release_stale_fixed_locks`.
 const STALE_FIXED_LOCK_HOURS: i64 = 4;
 
 /// Release stale fixed-chunk locks before a reschedule pass.
@@ -36,13 +30,12 @@ const STALE_FIXED_LOCK_HOURS: i64 = 4;
 /// Any fixed+Scheduled chunk whose `end_time` is more than
 /// `STALE_FIXED_LOCK_HOURS` hours before `now` is unlocked (`is_fixed = false`)
 /// so the scheduler can reclaim that slot and re-place the owning task.
+/// Each task that owns an unlocked chunk is synced with `sync_task_pinned` in the same
+/// transaction.
 ///
 /// Completed chunks are never touched: a completed chunk represents finished
 /// work and must not be reverted.
-///
-/// # Errors
-///
-/// Returns [`AppError::Database`] on any storage failure.
+/// A storage failure returns `AppError::Database`.
 pub(crate) fn release_stale_fixed_locks(
     store: &dyn Store,
     now: DateTime<Utc>,
@@ -86,9 +79,11 @@ pub enum DiffOp {
 
 /// Compute the diff between old auto-chunks and new placed chunks.
 ///
-/// Groups by `task_id`, pairs by closest start time (greedy), and classifies
-/// each pair as KEEP, UPDATE, DELETE, or CREATE. Preserves `google_event_id`
-/// on KEEP and UPDATE ops.
+/// Groups by `task_id` and pairs each new chunk with the closest unpaired old chunk by start
+/// time (greedy). A pair is KEEP when start and end are equal, and UPDATE otherwise.
+/// An unpaired old chunk is DELETE, and an unpaired new chunk is CREATE.
+/// An UPDATE op keeps the old `google_event_id`. A KEEP op carries only `chunk_id`, so the stored
+/// chunk keeps its `google_event_id` unchanged.
 #[must_use]
 // TODO(too-many-lines): split; task 019f9907-ed75-7552-8051-5fe4ffd2e01b
 #[allow(clippy::too_many_lines)]
@@ -129,7 +124,6 @@ pub fn diff_chunks(old_chunks: &[Chunk], new_chunks: &[Chunk]) -> Vec<DiffOp> {
         let mut paired_old: HashSet<usize> = HashSet::new();
         let mut paired_new: HashSet<usize> = HashSet::new();
 
-        // Greedy pairing: for each new chunk, find the closest old chunk.
         for (ni, new_chunk) in new.iter().enumerate() {
             let mut best_match: Option<usize> = None;
             let mut best_dist = i64::MAX;
@@ -192,7 +186,9 @@ pub fn diff_chunks(old_chunks: &[Chunk], new_chunks: &[Chunk]) -> Vec<DiffOp> {
     ops
 }
 
-/// Apply a list of [`DiffOp`]s to the store.
+/// Apply a list of [`DiffOp`]s to the store, in order.
+/// An `Update` for a chunk that the store does not have is skipped.
+/// A store error stops the loop and returns its `AppError`.
 fn apply_diff_ops(store: &dyn Store, ops: &[DiffOp], now: DateTime<Utc>) -> Result<(), AppError> {
     for op in ops {
         match op {
@@ -223,16 +219,15 @@ fn apply_diff_ops(store: &dyn Store, ops: &[DiffOp], now: DateTime<Utc>) -> Resu
 }
 
 /// Preparation state loaded identically by both scheduling pipelines: config
-/// and horizon, the immovable chunks, and the free-slot pool with busy external
-/// events and fixed chunks already subtracted.
+/// and horizon, the immovable chunks, and the free-slot pool (see `load` for
+/// the subtraction).
 struct ReschedulePrep {
     config: AppConfig,
     horizon_end: DateTime<Utc>,
     /// Fixed/completed (immovable) chunks.
     fixed: Vec<Chunk>,
-    /// Schedule windows minus busy external events and fixed chunks.
     free_slots: Vec<AvailableSlot>,
-    /// Task ids owning at least one fixed chunk (status sync needs this).
+    /// Task ids owning at least one fixed or completed chunk (status sync needs this).
     fixed_task_ids: HashSet<String>,
 }
 
@@ -240,6 +235,7 @@ impl ReschedulePrep {
     /// Load the shared prep state. Call AFTER any step that mutates tasks or
     /// chunks (recurring reconcile, overdue auto-cancel, duration fixes) so
     /// the snapshot reflects those changes.
+    /// A failed storage read or slot calculation returns its `AppError`.
     fn load(store: &dyn Store, now: DateTime<Utc>) -> Result<Self, AppError> {
         let config = store.get_config()?;
         let horizon_end = now + Duration::days(config.planning_horizon_days);
@@ -250,9 +246,7 @@ impl ReschedulePrep {
         let raw_slots =
             expand_schedule_windows(&all_schedules, &config.timezone, now, horizon_end)?;
 
-        // Step 7a: busy intervals come from the mirrored external events
-        // (Decision 5). Transparent and declined events carry busy=false and
-        // never subtract from slots.
+        // Transparent and declined events carry busy=false and never subtract from slots.
         let external_events = store.get_external_events_in_range(now, horizon_end)?;
         let mut all_occupied: Vec<OccupiedInterval> = external_events
             .iter()
@@ -291,6 +285,7 @@ impl ReschedulePrep {
 ///
 /// Fetches the task fresh from the store so the write is based on the current
 /// row; a task deleted since the pipeline started is skipped.
+/// A storage failure returns its `AppError`.
 fn sync_task_status(
     store: &dyn Store,
     task_id: &str,
@@ -341,10 +336,10 @@ fn retain_horizon_warnings(
 }
 
 /// Orchestrate a full reschedule of all pending/scheduled tasks.
-///
-/// Runs the full pipeline: recurring instance generation, overdue
-/// cancellation, slot expansion, scheduling, diff application, status updates,
-/// and config timestamp update.
+/// Also reconciles recurring instances, auto-cancels overdue tasks, releases stale
+/// fixed locks, and sets `last_reschedule` and `last_mutation`.
+/// It writes the new chunk placement and syncs task statuses.
+/// The returned warnings keep only those actionable inside the planning horizon.
 ///
 /// # Errors
 ///
@@ -356,8 +351,7 @@ pub fn reschedule(
     scheduler: &dyn Scheduler,
     now: DateTime<Utc>,
 ) -> Result<ScheduleResult, AppError> {
-    // ReschedulePrep re-reads config after the mutating steps below; this read
-    // only feeds reconcile's horizon and timezone.
+    // This read only feeds reconcile's horizon and timezone.
     let pre_config = store.get_config()?;
     let pre_horizon_end = now + Duration::days(pre_config.planning_horizon_days);
     let tz = pre_config.timezone_tz()?;
@@ -396,8 +390,6 @@ pub fn reschedule(
     })?;
     retain_horizon_warnings(&mut result.warnings, &tasks, horizon_end);
 
-    // Steps 9–11 (ARCHITECTURE.md §6) run in a single transaction so concurrent
-    // readers see either the old or new state, never a partial update.
     let ops = diff_chunks(&old_auto, &result.placed_chunks);
 
     let tasks_with_auto_chunks: HashSet<String> = result
@@ -409,6 +401,8 @@ pub fn reschedule(
     config.last_reschedule = Some(now);
     config.last_mutation = Some(now);
 
+    // Steps 9–11 (ARCHITECTURE.md §6) run in a single transaction so concurrent
+    // readers see either the old or new state, never a partial update.
     store.with_tx(&mut |tx| {
         apply_diff_ops(tx, &ops, now)?;
 
@@ -440,6 +434,14 @@ fn chunks_to_occupied(chunks: &[Chunk]) -> Vec<OccupiedInterval> {
 /// overdue cancellation, and the `last_reschedule` timestamp update. It targets
 /// only the cascade of tasks whose auto-chunks may be displaced by the changed
 /// initial tasks.
+/// Before scheduling, it raises `duration_minutes` of each initial task to its committed time
+/// when that time is larger. An initial task id with no task row is skipped.
+/// It also releases stale fixed locks, sets `last_mutation`, and syncs task statuses.
+/// The chunk changes, the status sync, and the config update run in one transaction.
+/// `placed_chunks` covers every affected task, including the cascade.
+/// `warnings` keep only those actionable inside the planning horizon.
+/// An empty `initial_task_ids` returns an empty result without any write, when the configured
+/// timezone is valid.
 ///
 /// # Errors
 ///
@@ -458,8 +460,7 @@ pub fn reschedule_incremental(
     initial_task_ids: &[String],
     now: DateTime<Utc>,
 ) -> Result<ScheduleResult, AppError> {
-    // Timezone parse is validation only — fail fast even when there is nothing
-    // to do. ReschedulePrep below re-reads config after the duration fixes.
+    // Timezone parse is validation only — fail fast even when there is nothing to do.
     store.get_config()?.timezone_tz()?;
 
     if initial_task_ids.is_empty() {
@@ -509,8 +510,6 @@ pub fn reschedule_incremental(
         m
     };
 
-    // Remaining = duration − logged − fixed, floored at 0 — the same formula
-    // DefaultScheduler uses, so both pipelines sort identically.
     let mut all_tasks = store.get_schedulable_tasks()?;
     let remaining_by_task: HashMap<String, i64> = all_tasks
         .iter()
@@ -534,7 +533,6 @@ pub fn reschedule_incremental(
     }
 
     let mut affected: HashSet<String> = initial_task_ids.iter().cloned().collect();
-    // Snapshots: old auto-chunks before any changes (for diff in step 7).
     let mut old_auto_by_task: HashMap<String, Vec<Chunk>> = HashMap::new();
     let mut new_auto_by_task: HashMap<String, Vec<Chunk>> = HashMap::new();
     let mut processed: HashSet<String> = HashSet::new();
@@ -585,8 +583,6 @@ pub fn reschedule_incremental(
         processed.insert(task.id.clone());
     }
 
-    // Steps 7–9 run in a single transaction so concurrent readers see
-    // either the old or new state, never a partial update.
     let empty_chunks: Vec<Chunk> = Vec::new();
     let mut all_placed: Vec<Chunk> = Vec::new();
     for task_id in &affected {
@@ -616,7 +612,6 @@ pub fn reschedule_incremental(
             sync_task_status(tx, task_id, has_chunks, now)?;
         }
 
-        // Step 9: Update config (last_mutation — NOT last_reschedule)
         tx.update_config(&config)
     })?;
 

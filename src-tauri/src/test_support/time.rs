@@ -13,6 +13,9 @@ use chrono::{DateTime, TimeZone, Utc};
 /// Seconds are always zero; the rare test that needs sub-minute precision adds
 /// `+ Duration::seconds(n)` at the call site rather than burdening every caller
 /// with a seconds argument.
+///
+/// Panics when the arguments do not form a valid date or time, for example a day
+/// that the month does not have.
 #[must_use]
 pub(crate) fn utc(year: i32, month: u32, day: u32, hour: u32, min: u32) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(year, month, day, hour, min, 0)
@@ -30,9 +33,9 @@ pub(crate) fn test_now() -> DateTime<Utc> {
 
 /// Canonical `Instant` for deterministic auth-deadline tests.
 ///
-/// Initialized exactly once per process (the first test that calls this).
-/// All tests reuse the same `Instant`. To simulate a point after `N` seconds,
-/// use `test_instant_now() + Duration::from_secs(N)`.
+/// Initialized exactly once per process, by the first test that calls this. To
+/// simulate a point after `N` seconds, use
+/// `test_instant_now() + Duration::from_secs(N)`.
 #[must_use]
 pub(crate) fn test_instant_now() -> Instant {
     static NOW: OnceLock<Instant> = OnceLock::new();

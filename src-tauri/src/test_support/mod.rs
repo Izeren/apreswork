@@ -7,20 +7,12 @@
 //! [`SqliteStore`](crate::db::sqlite::SqliteStore) running against a `:memory:`
 //! database ([`test_store`]). It enforces the same schema, foreign keys, and
 //! query semantics as production, so a service test can never pass because of a
-//! divergent hand-rolled double. There is intentionally no in-memory fake to
-//! maintain or contract-test.
+//! divergent hand-rolled double.
 //!
-//! Helpers live in concern-scoped submodules and are re-exported flat:
-//! - [`store`] — real in-memory store construction + the standard test config.
-//! - [`seed`] — FK-aware seeding through the real write API.
-//! - [`time`] — deterministic `DateTime` constructors.
-//!
-//! There is no `FailingStore` here: the audit found zero tests that inject a
-//! storage-layer error — every error path asserts the service's own
-//! `Validation` / `NotFound` logic, and `NotFound` already arises naturally
-//! when a row is simply absent. Add a thin `FailingStore<S>` decorator (wrap
-//! the real store, delegate everything, return `Err` for one targeted method)
-//! the first time a real consumer appears.
+//! There is no `FailingStore` here, because no test injects a storage-layer
+//! error. Add a thin `FailingStore<S>` decorator (wrap the real store, delegate
+//! everything, return `Err` for one targeted method) the first time a real
+//! consumer appears.
 
 mod asserts;
 pub(crate) mod calendar;

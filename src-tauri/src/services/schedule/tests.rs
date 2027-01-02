@@ -1,8 +1,6 @@
 // Copyright 2026 Aleksandr Iushmanov (@izeren)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tests for the schedule service (child module of `services::schedule`).
-
 use chrono::{NaiveTime, Weekday};
 use test_case::test_case;
 
@@ -48,8 +46,6 @@ fn empty_update_input() -> UpdateScheduleInput {
     }
 }
 
-/// Single Tue 19:00–`end` window wrapped in an `UpdateScheduleInput`.
-/// Used across all schedule-shrink/grow tests that need exactly one window.
 fn single_tue_window(end: NaiveTime) -> UpdateScheduleInput {
     let mut input = empty_update_input();
     input.windows = Some(vec![make_window_input(Weekday::Tue, hm(19, 0), end)]);
@@ -245,7 +241,6 @@ fn update_schedule_window_replace() {
     assert_eq!(result.windows[1].day_of_week, Weekday::Sat);
     assert_ne!(result.windows[0].id, custom.windows[0].id);
 
-    // Verify the new windows are persisted, not just returned in-memory.
     let stored = get_schedule(&store, "sched-2").expect("read back");
     assert_eq!(stored.windows.len(), 2);
     assert_eq!(stored.windows[0].day_of_week, Weekday::Fri);
@@ -579,7 +574,6 @@ fn update_schedule_shrink_succeeds_when_only_terminal_task_is_oversized() {
     let store = test_store();
     seed_schedule(&store, &make_custom_schedule("sched-terminal"));
 
-    // Completed task with min_chunk that would fail splittable check
     let task = Task {
         id: "task-done".to_owned(),
         status: TaskStatus::Completed,
@@ -591,7 +585,6 @@ fn update_schedule_shrink_succeeds_when_only_terminal_task_is_oversized() {
     };
     store.create_task(&task).expect("seed completed task");
 
-    // Shrink to 80-min window: would fail for a non-terminal task, but not here
     let result = update_schedule(
         &store,
         "sched-terminal",
@@ -609,7 +602,6 @@ fn update_schedule_shrink_succeeds_when_only_inactive_template_is_oversized() {
     let store = test_store();
     seed_schedule(&store, &make_custom_schedule("sched-inactive-tmpl"));
 
-    // Inactive template: duration exceeds new window, but should not block edit
     let tmpl = RecurringTemplate {
         id: "tmpl-inactive".to_owned(),
         duration_minutes: 90,
@@ -621,7 +613,6 @@ fn update_schedule_shrink_succeeds_when_only_inactive_template_is_oversized() {
         .create_template(&tmpl)
         .expect("seed inactive template");
 
-    // Shrink to 80-min window
     let result = update_schedule(
         &store,
         "sched-inactive-tmpl",
@@ -637,11 +628,9 @@ fn update_schedule_shrink_succeeds_when_only_inactive_template_is_oversized() {
 #[test]
 fn update_schedule_rename_only_skips_capacity_check() {
     let store = test_store();
-    // Schedule with only a window-less test default
     let custom = make_custom_schedule("sched-rename");
     seed_schedule(&store, &custom);
 
-    // Seed a task that would fail capacity if windows were checked
     let task = Task {
         id: "task-rename".to_owned(),
         duration_minutes: 300,
@@ -652,7 +641,6 @@ fn update_schedule_rename_only_skips_capacity_check() {
     };
     store.create_task(&task).expect("seed task");
 
-    // Rename only (no windows change) → capacity check not triggered
     let mut input = empty_update_input();
     input.name = Some("Renamed Evening".to_owned());
     let result = update_schedule(&store, "sched-rename", input, test_now());
@@ -667,7 +655,6 @@ fn update_schedule_window_growth_always_succeeds() {
     let store = test_store();
     seed_schedule(&store, &make_custom_schedule("sched-grow"));
 
-    // No-split task that fits the original 120-min window
     let task = Task {
         id: "task-grow".to_owned(),
         duration_minutes: 60,
@@ -677,7 +664,6 @@ fn update_schedule_window_growth_always_succeeds() {
     };
     store.create_task(&task).expect("seed task");
 
-    // Grow window to 180 min — must always succeed (nothing becomes unfit)
     let result = update_schedule(
         &store,
         "sched-grow",
@@ -761,15 +747,9 @@ fn update_schedule_shrink_error_names_offending_template() {
 
 #[test]
 fn update_schedule_shrink_auto_no_split_task_uses_duration_as_required_window() {
-    // Covers the `||` short-circuit path in required_window_minutes where
-    // no_split=false but duration ≤ min_chunk (auto-no-split); the required
-    // window is duration (not min_chunk).
     let store = test_store();
     seed_schedule(&store, &make_custom_schedule("sched-auto-ns"));
 
-    // no_split=false, duration=20, min_chunk=30 → effective_no_split via
-    // duration ≤ min_chunk (20 ≤ 30).  required_window_minutes returns
-    // duration (20), not min_chunk (30).
     let task = Task {
         id: "task-auto-ns".to_owned(),
         duration_minutes: 20,
@@ -780,7 +760,6 @@ fn update_schedule_shrink_auto_no_split_task_uses_duration_as_required_window() 
     };
     store.create_task(&task).expect("seed task");
 
-    // Shrink to 15-min window: duration(20) > 15 → reject
     let result = update_schedule(
         &store,
         "sched-auto-ns",
@@ -792,13 +771,10 @@ fn update_schedule_shrink_auto_no_split_task_uses_duration_as_required_window() 
 
 #[test]
 fn update_schedule_window_check_ignores_templates_from_other_schedules() {
-    // Covers the false branch of the schedule_id filter in the active-template
-    // capacity check: a template on a different schedule must be ignored.
     let store = test_store();
     seed_schedule(&store, &make_custom_schedule("sched-filter"));
     seed_schedule(&store, &make_custom_schedule("other-sched"));
 
-    // An active template on a DIFFERENT schedule with a large duration.
     let other_tmpl = RecurringTemplate {
         id: "tmpl-other-sched".to_owned(),
         duration_minutes: 180,
@@ -808,8 +784,6 @@ fn update_schedule_window_check_ignores_templates_from_other_schedules() {
     };
     store.create_template(&other_tmpl).expect("seed template");
 
-    // Shrink "sched-filter" to 80 min.  The 180-min template is on a
-    // different schedule and must NOT block this edit.
     let result = update_schedule(
         &store,
         "sched-filter",

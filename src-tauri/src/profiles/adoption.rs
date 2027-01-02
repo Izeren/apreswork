@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Legacy adoption (M13.4): the first launch of a profiles-aware build turns
-//! the pre-profiles database (and Google token) into the "Default" profile.
+//! the pre-profiles database (and Google token) into the
+//! [`DEFAULT_PROFILE_NAME`] profile.
 //!
 //! Crash-safety ordering:
-//! 1. **Copy** legacy files into the new profile directory (idempotent —
-//!    a retry overwrites partial copies).
+//! 1. **Copy** legacy files into the new profile directory. A retry creates a
+//!    new directory, so a partial copy of a crashed attempt stays behind.
 //! 2. **Write the registry** (atomic rename).
-//! 3. **Rename** the originals to `*.pre-profiles-backup` last.
+//! 3. **Rename** the originals with [`LEGACY_BACKUP_SUFFIX`] last.
 //!
 //! A crash before step 2 retries cleanly on the next start (the legacy files
 //! are still in place). A crash between 2 and 3 leaves the originals behind;
@@ -37,11 +38,14 @@ const TOKEN_FILE: &str = "google_auth.json";
 /// - Registry exists → load it and rename any leftover legacy files (a
 ///   previous run may have crashed between the registry write and the
 ///   renames).
-/// - No registry → create the "Default" profile; when a pre-profiles
-///   `apreswork.db` exists in `data_dir` it is copied into the profile
-///   directory together with the Google token from `config_dir` (the Google
+/// - No registry → create the [`DEFAULT_PROFILE_NAME`] profile. Each legacy
+///   file that exists is copied into the profile directory: the `DB_FILES`
+///   from `data_dir`, and the `TOKEN_FILE` from `config_dir` (the Google
 ///   Calendar integration shipped the token at the config-dir path before
-///   profiles existed).
+///   profiles existed). The originals are renamed with
+///   [`LEGACY_BACKUP_SUFFIX`] after the new registry is saved.
+///
+/// Returns the loaded or the created registry.
 ///
 /// # Errors
 ///
@@ -111,6 +115,8 @@ fn copy_legacy_files(
 /// A pre-existing backup of the same name is overwritten — after adoption the
 /// canonical data lives in the profile directory, so the newest leftover is
 /// the one worth keeping.
+/// A missing legacy file is skipped.
+/// Gives `AppError::Internal` naming the file when a rename fails.
 fn rename_legacy_to_backup(data_dir: &Path, config_dir: &Path) -> Result<(), AppError> {
     for src in legacy_paths(data_dir, config_dir) {
         if !src.exists() {
@@ -136,20 +142,26 @@ mod tests {
     use super::{load_or_adopt, DEFAULT_PROFILE_NAME, LEGACY_BACKUP_SUFFIX};
     use crate::profiles::registry::{self, ProfilesRegistry, REGISTRY_VERSION};
 
+    /// The fixed instant of the tests.
     fn now() -> chrono::DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 7, 12, 12, 0, 0).unwrap()
     }
 
+    /// A temporary data directory and a temporary config directory.
+    /// Panics when a directory cannot be created.
     fn dirs() -> (TempDir, TempDir) {
         (tempdir().expect("data dir"), tempdir().expect("config dir"))
     }
 
-    /// Run `load_or_adopt` and return the directory created for the first profile.
+    /// Runs [`load_or_adopt`] and returns the directory of the first profile.
+    /// Panics when `load_or_adopt` gives an error or a registry with no profile.
     fn adopted_profile_dir(data: &std::path::Path, config: &std::path::Path) -> std::path::PathBuf {
         let registry = load_or_adopt(data, config, now()).expect("adopt");
         registry::profile_dir(data, &registry.profiles[0].id)
     }
 
+    /// Writes the legacy database and its WAL file into `data_dir`.
+    /// Panics when a file cannot be written.
     fn write_legacy_db(data_dir: &std::path::Path) {
         std::fs::write(data_dir.join("apreswork.db"), b"main-db-bytes").expect("db");
         std::fs::write(data_dir.join("apreswork.db-wal"), b"wal-bytes").expect("wal");

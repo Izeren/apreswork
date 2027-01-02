@@ -4,9 +4,8 @@
 //! Concrete calendar-sync providers.
 //!
 //! Composition-root helper that selects the active calendar-sync provider and
-//! matching backup target. Selection is based on the `sync_provider` config
-//! key and the availability of resolved credentials.
-//! One selection policy: the pair always agrees on the account.
+//! matching backup target. One selection policy: the pair always agrees on the
+//! account. See `select_providers`.
 
 pub mod google;
 pub(crate) mod google_client_creds;
@@ -28,8 +27,10 @@ fn noop_providers() -> (Arc<dyn CalendarSync>, Arc<dyn BackupTarget>) {
     (Arc::new(noop::NoopCalendarSync), Arc::new(NoopBackupTarget))
 }
 
-/// The `from_keyring_fn` parameter is injected so callers can test
-/// resolution without touching the OS keyring.
+/// Resolves Google client credentials from the environment or the keyring. A keyring error
+/// gives `None` and logs a warning.
+/// The `from_keyring_fn` parameter is injected so callers can test resolution without touching
+/// the OS keyring.
 pub(crate) fn resolve_client_creds(
     from_keyring_fn: impl FnOnce() -> Result<Option<google::GoogleCredentials>, AppError>,
 ) -> Option<google::GoogleCredentials> {
@@ -128,6 +129,8 @@ mod tests {
         }
     }
 
+    /// Tells the Google provider from the noop provider. The noop provider returns `Err` from
+    /// `begin_auth`, so a successful `begin_auth` means Google.
     fn is_google(provider: &Arc<dyn CalendarSync>) -> bool {
         provider
             .begin_auth(test_now(), crate::test_support::test_instant_now())
