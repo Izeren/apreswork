@@ -1,5 +1,11 @@
 {
   "mode": "enforce",
+  "convergence": {
+    "max_rounds": 3,
+    "max_looks": 5,
+    "no_rule_share": 0.10,
+    "no_rule_min_findings": 10
+  },
   "scope": [
     "src/**/*.ts",
     "src/**/*.svelte",
